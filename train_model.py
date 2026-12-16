@@ -3,7 +3,7 @@ STAGE 2 — TRAIN THE MODEL  (needs the donation labels)
 =====================================================
 Reads the stage 1 folder (or runs stage 1 first) and:
 
-  1. labels        donation grade 0–3 from total_donated
+  1. labels        donation grade 0–4 from total_donated
   2. text score    one logistic regression on the text vectors, out-of-fold -> text_score + one part per text group
   3. model inputs  74 separate scores + 49 text inputs  (other input sets kept only for comparison)
   4. LambdaRank    LightGBM, 5 seeds, scores can never lower the rank (monotone)

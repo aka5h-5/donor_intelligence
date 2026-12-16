@@ -1,7 +1,7 @@
 """
 RANKER — labels, leak guard, LambdaRank, test table, explanations
 ================================================================
-Leak guard (removes gifts to IIT Madras), donation grades 0–3, LightGBM LambdaRank (5 seeds, monotone),
+Leak guard (removes gifts to IIT Madras), donation grades 0–4, LightGBM LambdaRank (5 seeds, monotone),
 test table (Random / Wealth list / Our method), friendly scores and "why", and the 19 groups used
 to add up the explanation per group and per dimension.
 """
@@ -24,7 +24,8 @@ WEALTH_COLS = ["personal_wealth_reported_networth", "personal_wealth_estimated_n
 DONOR_SEP = ";"
 
 
-AMOUNT_CUTS = [(0, 0), (1_00_000, 1), (10_00_000, 2)]   # ₹0 -> 0, ≤₹1L -> 1, ≤₹10L -> 2, more -> 3
+AMOUNT_STEPS = [1, 10_00_000, 1_00_00_000, 10_00_00_000]   # ₹0 -> 0, <₹10L -> 1, ₹10L–<₹1Cr -> 2, ₹1Cr–<₹10Cr -> 3,
+                                                          # ₹10Cr+ -> 4  (grade = number of steps reached)
 
 
 GRADE_CUTS = [(0, 0), (1, 1), (3, 2)]                   # 0 projects -> 0, 1 -> 1, 2–3 -> 2, 4+ -> 3
@@ -107,9 +108,9 @@ def mask_leaks(people):
 # 1. LABELS from the projects file
 # ============================================================================
 def make_labels(people, projects):
-    """Returns (projects_backed, total_donated, grade 0–3, description).
-    People CSV has DONATION_COL -> grade from TOTAL AMOUNT (AMOUNT_CUTS).
-    Otherwise                   -> grade from NUMBER OF PROJECTS backed (GRADE_CUTS)."""
+    """Returns (projects_backed, total_donated, grade, description).
+    People CSV has DONATION_COL -> grade 0–4 from TOTAL AMOUNT (AMOUNT_STEPS).
+    Otherwise                   -> grade 0–3 from NUMBER OF PROJECTS backed (GRADE_CUTS)."""
     if "donor_ids" in projects:
         n_backed, count_grade = labels_from_projects(people, projects)
     else:
@@ -120,9 +121,7 @@ def make_labels(people, projects):
                              "nothing to build labels from.")
         return n_backed, np.full(len(people), np.nan), count_grade, "number of projects backed"
     total = pd.to_numeric(people[rd.DONATION_COL], errors="coerce").fillna(0).to_numpy()
-    grade = np.full(len(total), 3)
-    for cut, g in reversed(AMOUNT_CUTS):
-        grade[total <= cut] = g
+    grade = sum((total >= s).astype(int) for s in AMOUNT_STEPS)
     return n_backed, total, grade, f"total amount donated ('{rd.DONATION_COL}')"
 
 
@@ -274,13 +273,14 @@ def baseline_rows(people, y, folds):
 
 def evaluate(name, y, score, folds):
     K = metric_k(len(y))
+    top_grade = y.max()          # 4 with amount grades (3 if nobody reached ₹10Cr), 3 with project-count grades
     ndcg, top_caught, rate = [], [], []
     for k in range(rd.N_FOLDS):
         m = folds == k
         yk, sk = y[m], score[m]
         top = np.argsort(-sk)[:K]
         ndcg.append(ndcg_score([yk], [sk], k=K))
-        top_caught.append((yk[top] == 3).sum() / max((yk == 3).sum(), 1))
+        top_caught.append((yk[top] == top_grade).sum() / max((yk == top_grade).sum(), 1))
         rate.append((yk[top] >= 1).mean())
     return {"model": name, f"NDCG@{K}": np.mean(ndcg),
             f"share of top-grade donors in top {K}": np.mean(top_caught),

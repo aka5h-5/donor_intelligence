@@ -84,7 +84,7 @@ def pitch_list(res, title, description, pool, fit_weight, top):
 
 
 SEGMENTS = {"Everyone": None, "New prospects (never gave)": [0],
-            "Upgrade candidates (lowest donor grade)": [1], "Strong donors (grades 2–3)": [2, 3]}
+            "Upgrade candidates (lowest donor grade)": [1], "Strong donors (grade 2+)": [2, 3, 4]}
 
 # ============================================================================
 # SIDEBAR — inputs
