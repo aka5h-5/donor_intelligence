@@ -1,0 +1,1082 @@
+# Block B scoring config  (Block B scoring instruction set v1, 8 Dec 2026)
+# Every number here is a STARTING VALUE to tune with the fundraising team. Change a value and re-run
+# prepare_features.py: scores are recomputed from the stored data, with no new searches or LLM calls.
+version: "scoring-v1"
+
+# ---------------------------------------------------------------- Method 1: log scale (money)
+# score = 5 + 5 × log10(value ÷ anchor_5) ÷ log10(anchor_10 ÷ anchor_5), capped to 0–10.  Values in ₹ crore.
+log_scale:
+  networth:
+    label: "Personal net worth"
+    amount_kinds: [networth]
+    anchor_5: 10            # ₹10 crore  -> score 5
+    anchor_10: 10000        # ₹10,000 crore -> score 10
+    columns:                # first column with a value is used (reported before estimated before triangulated)
+      - personal_wealth_reported_networth
+      - personal_wealth_reported_networth_range
+      - personal_wealth_estimated_networth
+      - personal_wealth_triangulated_networth_midpoint
+    estimated_columns:      # a figure the LLM estimated (not reported) -> confidence × 0.6
+      - personal_wealth_estimated_networth
+      - personal_wealth_triangulated_networth_midpoint
+  compensation:
+    label: "Annual compensation"
+    amount_kinds: [salary]
+    anchor_5: 1
+    anchor_10: 100
+    columns:
+      - financial_compensation_current_role_annual_amount_inr
+      - financial_compensation_current_role_annual_range
+  largest_gift:
+    label: "Largest single gift (to others; gifts to IIT Madras are excluded)"
+    amount_kinds: [gift]
+    anchor_5: 0.1           # ₹10 lakh
+    anchor_10: 100
+    per_item: true          # score the largest single amount, not the total
+    columns:
+      - personal_family_giving_amounts
+      - family_wealth_donations
+  company_turnover:
+    label: "Company turnover"
+    amount_kinds: [revenue]
+    anchor_5: 100
+    anchor_10: 100000       # ₹1 lakh crore
+    columns:
+      - current_employer_financial_csr_eligibility_turnover
+      - owned_controlled_company_financial_csr_eligibility_turnover
+
+# ---------------------------------------------------------------- Method 2: points scale (facts and counts)
+count_curve:                # count -> score; 5 or more -> 10
+  0: 0
+  1: 4
+  2: 6
+  3: 8
+  4: 9
+  5: 10
+
+counts:                     # dimensions scored by the count curve (number of bullets across the columns)
+  giving_history:
+    label: "Giving history (gifts to others; IIT Madras excluded)"
+    columns: [personal_family_giving_organizations, personal_family_philanthropic_support_relationships]
+  board_roles:
+    label: "Board and trustee roles"
+    columns: [board_governance_formal_board_roles, board_governance_trustee_roles, company_directorship_company_directorships]
+  public_visibility:
+    label: "Public visibility (talks, awards, coverage)"
+    columns: [public_recognition_speaking_engagements, public_recognition_awards_and_honours,
+              public_recognition_publications_and_media, personal_speaking_topics]
+
+checklists:                 # yes / no / unknown questions; points for each yes, total capped at 10
+  iitm_affinity:
+    label: "IIT Madras affinity"
+    items:
+      - question: "Has donated to IIT Madras"
+        points: 3
+        display_only: true  # shown to the team, NEVER used to train the model (it is the label)
+        source: donated_to_iitm
+      - question: "Holds or held an alumni role"
+        points: 2
+        columns: [iitm_alumni_engagement_roles]
+      - question: "Campus talks or events (+1 each, max +2)"
+        points_each: 1
+        max_points: 2
+        columns: [iitm_alumni_engagement_events, iitm_alumni_engagement_activities]
+      - question: "Faculty or department ties"
+        points: 1
+        columns: [iitm_faculty_department_ties_relationships, iitm_faculty_department_ties_people]
+      - question: "Family members at IIT Madras"
+        points: 1
+        columns: [iitm_family_connections_people, iitm_family_connections_relationships]
+  ownership:
+    label: "Founder / owner standing"
+    items:
+      - question: "Founded or co-founded a company"
+        points: 4
+        columns: [founder_company_founded_companies, founder_company_cofounded_companies]
+      - question: "Promoter or controlling shareholder"
+        points: 3
+        columns: [control_company_control_status, control_company_promoter_positions]
+        must_match: "promoter|controlling"
+      - question: "Holds a stake in other companies"
+        points: 2
+        columns: [other_company_ownership_interests]
+      - question: "Sits on a listed company board"
+        points: 1
+        columns: [company_directorship_listed_company_boards]
+
+# ---------------------------------------------------------------- Method 3: signed scale (events with a direction)
+timing:
+  label: "Timing (is now a good moment to ask?)"
+  half_life_years: 2        # an event 2 years old counts half
+  start: 5                  # neutral; no events -> unknown
+  columns: [capital_market_ipo_events, capital_market_listing_events, wealth_creation_founder_owner_events,
+            founder_owner_exit_transactions, employee_equity_liquidity_sale_events, company_growth_events,
+            company_growth_expansion_events, company_financial_strength_credit_rating_changes,
+            leadership_change_events, personal_cause_positions]
+  criticism_only_columns: [personal_cause_positions]   # opinions: only "criticism of the institute" is read here
+  rating_scale: [AAA, AA+, AA, AA-, A+, A, A-, BBB+, BBB, BBB-, BB+, BB, BB-, B+, B, B-, C, D]
+  rating_move_points: {down: -1, up: 1, same: 0}   # "from A+ to A" read from the two grades, whatever word is used
+  events:                   # first matching rule wins (checked top to bottom)
+    - {name: "Criticism of / litigation against the institute", points: -2,
+       match: "(criticis|litigation|lawsuit|against).{0,60}(IIT|institute|university)"}
+    - {name: "Credit downgrade, layoffs, decline", points: -1,
+       match: "downgrad|layoff|laid off|declin|insolven|loss-making|shut down"}
+    - {name: "IPO, exit or large stake sale (cash in hand)", points: 2,
+       match: "\\bIPO\\b|listing|listed on|offer for sale|\\bOFS\\b|exit|acquired by|stake sale|sold .{0,30}(stake|shares)|secondary sale"}
+    - {name: "Credit rating reaffirmed", points: 0, match: "reaffirm"}
+    - {name: "Company growth or expansion", points: 1,
+       match: "expan|growth|grew|new (plant|facility|office)|acquisition|capacity"}
+
+# counts: the same organisation named in two fields is counted once
+count_dedupe: true
+
+# ---------------------------------------------------------------- Numbers written inside text (text + numbers in one cell)
+# How a number is read when words sit around it. Every amount kept or changed is noted in the breakdown.
+text_numbers:
+  look_back_chars: 40         # words this close BEFORE a number, in the same clause, decide what it is
+  # money after these words counts against (net: assets minus a loan; a loss scores 0, not as a profit)
+  negative_words: '\b(?:loans?|debts?|liabilit(?:y|ies)|mortgages?|borrowings?|losses|loss|deficits?|write[- ]?offs?|impairments?|outstanding dues)\b'
+  # a number after these words is an OLD value: the new one is used ("₹500 crore, up from ₹350 crore")
+  old_value_words: '(?:up from|down from|compared (?:to|with)|vs\.?|versus|previously|earlier|was|from a (?:high|peak|low) of)\s*$'
+  # "<verb> ... from X to Y" and "<verb> to Y": Y is the value now ("stake diluted from 26% to 18%")
+  change_verbs: 'rose|grew|increased|jumped|climbed|fell|declined|dropped|decreased|reduced|cut|diluted|trimmed|revised|changed|moved|upgraded|downgraded'
+  # counts written with a size word ("2.3 lakh employees", "1.5k customers")
+  count_multipliers: {lakh: 100000, lakhs: 100000, lac: 100000, lacs: 100000, crore: 10000000, crores: 10000000,
+                      cr: 10000000, k: 1000, thousand: 1000, million: 1000000, mn: 1000000, m: 1000000,
+                      billion: 1000000000, bn: 1000000000}
+  dedupe_total_across_columns: true   # "total" parts: the same amount + year in two columns is counted once
+  # WHAT KIND OF MONEY an amount is, from the words around it (Part B: decide by the kind of value).
+  # The word right AFTER the amount wins ("₹300 crore revenue"); else the NEAREST word before it, in the same
+  # clause and not past an earlier amount ("profit of ₹300 crore"). A score with amount_kinds keeps only amounts
+  # of those kinds plus amounts with no kind word (the column itself says what they are).
+  kind_look_back_chars: 60
+  amount_kinds:
+    networth:  'net ?worth|personal wealth|wealth|fortune'
+    revenue:   'revenues?|turnover|sales|top ?line'
+    profit:    'profits?|pat|ebitda|earnings|net income'
+    gift:      'donat\w*|gifts?|gifted|granted|grants?|pledg\w*|contribut\w*|endow\w*|funded|supported|philanthrop\w*'
+    salary:    'salary|pay|compensation|remuneration|ctc|package|bonus|fees?'
+    valuation: 'valuation|valued at|market cap\w*|enterprise value|post-money|pre-money'
+    raised:    'raised|raises?|raising|funding|round|series [a-f]|seed|ipo|qip|placement|rights issue'
+    invested:  'invest\w*|backed|bought into'
+    sale:      'sold|sales? of (?:stake|shares)|exit\w*|proceeds|realis\w*|realiz\w*|cashed|divest\w*|buyback|offer for sale'
+    managed:   'aum|assets under management|managing|manages|corpus'
+    csr:       'csr'
+    assets:    'assets?|portfolio|holdings?|propert(?:y|ies)|apartment|villa|bungalow|land|flat|art\w*|paintings?|jewel\w*|cars?|yachts?|aircraft'
+
+  # TEXT/LIST COLUMNS THAT NO PART NAMES (Part B: decide by the kind of value, not by the section).
+  # Decided from column names and data types only, never from the data (A7: a new person changes nothing).
+  # Every amount in such a column is scored by the part for its kind; the column ALSO stays in embeddings.
+  route_unscored_text: true
+  route_types: '^(?:Text|List)'            # data types (blockb_variable_types.csv) that are routed
+  # kind of an amount with no kind word of its own, from the column name (first match wins; none = only
+  # amounts with a kind word are scored)
+  # A third value "fixed": the column name decides the kind even when a word says otherwise
+  # (a company's CSR spend "funded" or "supported" a programme: it is CSR money, not the person's gift).
+  column_kinds:
+    - [csr,      '^company_csr|_csr_', fixed]
+    - [gift,     'giving|donation|philanthrop|grant']
+    - [sale,     'exit|stake_sales|realised|sale']
+    - [raised,   'funding|capital_raise|placement|qip|rights_issue|preferential']
+    - [invested, 'investment|angel|private_equity|family_office|_funds|alternative']
+    - [assets,   '^personal_wealth_.*(?:asset|realestate|propert|art_|luxury|auction)']
+  # which EXISTING part scores each kind (its anchors are used; no new anchors). A {column prefix: part}
+  # map picks by prefix, "default" otherwise. ★ = instruction-set score: routed columns are read only
+  # when its own columns are empty (it uses the first column with a value). Kinds not listed (managed:
+  # funds a person manages but does not own) are not scored and stay in embeddings only.
+  kind_parts:
+    networth:  "★networth"
+    salary:    "★compensation"
+    revenue:   "★company_turnover"
+    gift:      {default: "★largest_gift", family_wealth: family donations, institutional: institutional gifts}
+    profit:    {default: employer profit and net worth, owned_controlled: own company profit and net worth,
+                control_company: own company profit and net worth}
+    valuation: {default: latest valuation, capital_market: market value}
+    raised:    {default: funding raised, capital_market: capital raised by their company}
+    invested:  amount invested
+    sale:      cash in hand
+    assets:    {default: other assets, personal_wealth_realestate: real estate}
+    csr:       {default: employer CSR money, owned_controlled: own company CSR money}
+  # event lists (Part E: events with a direction) also go to the timing score; its event rules decide the points
+  event_columns: 'events?$|stake_sales|stake_acquisitions|holding_changes|milestones|transition|succession|retirement'
+
+# ---------------------------------------------------------------- Confidence (every dimension)
+confidence:
+  weights: {tier: 0.35, agreement: 0.25, recency: 0.20, narrowness: 0.20}
+  source_tiers:             # matched against the source URL / name, first match wins
+    - {tier: 0.95, match: "bseindia|nseindia|sebi\\.gov|mca\\.gov|screener\\.in|tofler|zaubacorp|tracxn|crunchbase|moneycontrol|annual report|prospectus|filing"}
+    - {tier: 0.90, match: "\\.ac\\.in|\\.edu|iitm|company website|investor relations|\\.gov"}
+    - {tier: 0.85, match: "economictimes|livemint|thehindu|business-standard|forbes|reuters|bloomberg|financialexpress|moneycontrol\\.com/news|press release|news"}
+    - {tier: 0.70, match: "podcast|spotify|youtube|apple\\.com/podcast"}
+    - {tier: 0.45, match: "medium\\.com|blogspot|wordpress|substack|blog"}
+  other_tier: 0.40
+  agreement: {1: 0.5, 2: 0.8, 3: 1.0}       # distinct websites agreeing (3 or more -> 1.0)
+  recency: [{max_years: 1, value: 1.0}, {max_years: 3, value: 0.7}, {max_years: 999, value: 0.4}]
+  narrowness: [{max_ratio: 2, value: 1.0}, {max_ratio: 5, value: 0.7}, {max_ratio: 10, value: 0.4}, {max_ratio: 1.0e18, value: 0.2}]
+  estimated_factor: 0.6
+
+# Should text columns that a score already reads ALSO be embedded? true = both, false = each column in one place
+embed_scored_text: true
+
+# ================= GROUP SCORES (one 0–10 score per group of the 19-group table) ================
+# Each group score = weighted average of its components. Component methods:
+#   dimension   one of the scores above (net worth, pay, ...)       log        Method 1 log scale (crore, number or percent)
+#   curve       count curve (optionally only items matching)        log_count  log scale on the number of distinct items
+#   points      first matching words -> points                      checklist  yes/no items -> points
+#   recency     latest date -> points (table `recency`)            thresholds number -> points by bands
+groups:
+  G01:
+    name: Compensation
+    components:
+    - name: compensation
+      method: dimension
+      dimension: compensation
+      weight: 2
+    - name: past annual pay
+      method: log
+      amount_kinds: [salary]
+      columns:
+      - financial_compensation_historical_role_annual_amount_inr
+      unit: crore
+      anchor_5: 1
+      anchor_10: 100
+      agg: largest
+      weight: 1
+    - name: board fees
+      method: log
+      amount_kinds: [salary]
+      columns:
+      - financial_compensation_board_role_annual_amount_inr
+      unit: crore
+      anchor_5: 0.1
+      anchor_10: 10
+      agg: largest
+      weight: 1
+  G02:
+    name: Company financial strength
+    components:
+    - name: company turnover
+      method: dimension
+      dimension: company_turnover
+      weight: 2
+    - name: employer profit and net worth
+      method: log
+      amount_kinds: [profit, networth]
+      columns:
+      - current_employer_financial_csr_eligibility_networth
+      - current_employer_financial_csr_eligibility_net_profit
+      - current_employer_financial_csr_pbt_year_minus_1
+      - current_employer_financial_csr_pbt_year_minus_2
+      - current_employer_financial_csr_pbt_year_minus_3
+      - current_employer_financial_csr_section198_net_profit_year_minus_1
+      - current_employer_financial_csr_section198_net_profit_year_minus_2
+      - current_employer_financial_csr_section198_net_profit_year_minus_3
+      - current_employer_financial_csr_average_section198_net_profit
+      - current_employer_financial_csr_eligibility_year_operating_cash_flow
+      unit: crore
+      anchor_5: 10
+      anchor_10: 10000
+      agg: largest
+      weight: 1
+    - name: own company profit and net worth
+      method: log
+      amount_kinds: [profit, networth]
+      columns:
+      - owned_controlled_company_financial_csr_eligibility_networth
+      - owned_controlled_company_financial_csr_eligibility_net_profit
+      - owned_controlled_company_financial_csr_pbt_year_minus_1
+      - owned_controlled_company_financial_csr_pbt_year_minus_2
+      - owned_controlled_company_financial_csr_pbt_year_minus_3
+      - owned_controlled_company_financial_csr_section198_net_profit_year_minus_1
+      - owned_controlled_company_financial_csr_section198_net_profit_year_minus_2
+      - owned_controlled_company_financial_csr_section198_net_profit_year_minus_3
+      - owned_controlled_company_financial_csr_average_section198_net_profit
+      - owned_controlled_company_financial_csr_eligibility_year_operating_cash_flow
+      unit: crore
+      anchor_5: 10
+      anchor_10: 10000
+      agg: largest
+      weight: 1
+    - name: cash reserves
+      method: log
+      columns:
+      - company_financial_strength_cash_reserves
+      unit: crore
+      anchor_5: 10
+      anchor_10: 10000
+      agg: largest
+      weight: 1
+    - name: market value
+      method: log
+      amount_kinds: [valuation]
+      columns:
+      - capital_market_market_capitalisation
+      - capital_market_enterprise_value
+      unit: crore
+      anchor_5: 100
+      anchor_10: 100000
+      agg: largest
+      weight: 1
+    - name: debt to equity
+      method: thresholds
+      columns:
+      - company_financial_strength_debt_to_equity
+      table:
+      - - 0.5
+        - 9
+      - - 1
+        - 7
+      - - 2
+        - 5
+      - - 4
+        - 3
+      - - 1000000000.0
+        - 1
+      direction: lower_better
+      weight: 1
+    - name: interest coverage
+      method: thresholds
+      columns:
+      - company_financial_strength_interest_coverage
+      table:
+      - - 10
+        - 9
+      - - 5
+        - 7
+      - - 2
+        - 5
+      - - 1
+        - 3
+      - - 0
+        - 1
+      direction: higher_better
+      weight: 1
+    - name: employees
+      method: log
+      columns:
+      - company_operating_scale_employee_count
+      unit: number
+      anchor_5: 100
+      anchor_10: 100000
+      agg: largest
+      weight: 1
+    - name: customers
+      method: log
+      columns:
+      - company_operating_scale_customer_count
+      unit: number
+      anchor_5: 1000
+      anchor_10: 10000000
+      agg: largest
+      weight: 1
+    - name: countries and markets
+      method: log
+      columns:
+      - company_operating_scale_country_count
+      - company_operating_scale_market_count
+      unit: number
+      anchor_5: 3
+      anchor_10: 100
+      agg: largest
+      weight: 1
+    - name: market share
+      method: log
+      columns:
+      - company_operating_scale_market_share
+      unit: percent
+      anchor_5: 1
+      anchor_10: 30
+      agg: largest
+      weight: 1
+  G03:
+    name: Company growth
+    components:
+    - name: funding raised
+      method: log
+      amount_kinds: [raised]
+      skip_amounts_after: 'valuation|valued at|post-money|pre-money|market cap'   # money raised, not the valuation
+      columns:
+      - company_funding_amounts
+      unit: crore
+      anchor_5: 10
+      anchor_10: 10000
+      agg: total
+      weight: 1
+    - name: latest valuation
+      method: log
+      amount_kinds: [valuation]
+      columns:
+      - company_funding_round_valuations
+      unit: crore
+      anchor_5: 100
+      anchor_10: 100000
+      agg: largest
+      weight: 1
+    - name: growth events
+      method: log_count
+      columns:
+      - company_growth_events
+      - company_growth_expansion_events
+      anchor_5: 1
+      anchor_10: 10
+      weight: 1
+  G04:
+    name: Personal wealth
+    components:
+    - name: networth
+      method: dimension
+      dimension: networth
+      weight: 2
+    - name: real estate
+      method: log
+      columns:
+      - personal_wealth_realestate_values
+      unit: crore
+      anchor_5: 1
+      anchor_10: 1000
+      agg: total
+      weight: 1
+    - name: other assets
+      method: log
+      columns:
+      - personal_wealth_asset_values
+      - personal_wealth_other_high_value_assets
+      unit: crore
+      anchor_5: 1
+      anchor_10: 1000
+      agg: total
+      weight: 1
+  G05:
+    name: Ownership and control
+    components:
+    - name: ownership
+      method: dimension
+      dimension: ownership
+      weight: 2
+    - name: value of stakes
+      method: log
+      columns:
+      - other_company_ownership_shareholding_values
+      unit: crore
+      anchor_5: 10
+      anchor_10: 10000
+      agg: total
+      weight: 1
+    - name: largest stake %
+      method: log
+      columns:
+      - other_company_ownership_percentages
+      unit: percent
+      anchor_5: 1
+      anchor_10: 50
+      agg: largest
+      weight: 1
+    - name: companies founded
+      method: curve
+      columns:
+      - founder_company_founder_status
+      weight: 1
+  G06:
+    name: Family wealth network
+    components:
+    - name: family wealth structures
+      method: checklist
+      weight: 2
+      items:
+      - question: Family foundation
+        points: 3
+        columns:
+        - family_wealth_family_foundations
+      - question: Family office or investment office
+        points: 3
+        columns:
+        - family_wealth_family_office_structures
+        - family_wealth_investment_offices
+        - family_wealth_family_investment_companies
+      - question: Family trust
+        points: 2
+        columns:
+        - family_wealth_family_trusts
+      - question: Family business or holding company
+        points: 2
+        columns:
+        - family_wealth_family_businesses
+        - family_wealth_holding_companies
+        - family_wealth_other_structures
+    - name: family donations
+      method: log
+      amount_kinds: [gift]
+      columns:
+      - family_wealth_donations
+      unit: crore
+      anchor_5: 0.1
+      anchor_10: 100
+      agg: total
+      weight: 1
+    - name: grant programmes and family investments
+      method: log_count
+      columns:
+      - family_wealth_grants
+      - family_wealth_grant_programmes
+      - family_wealth_family_investments
+      anchor_5: 1
+      anchor_10: 10
+      weight: 1
+  G07:
+    name: Investments
+    components:
+    - name: amount invested
+      method: log
+      amount_kinds: [invested, raised]
+      columns:
+      - personal_investment_investment_amounts
+      - personal_investment_exit_investment_amounts
+      - personal_investment_venture_capital_activity
+      unit: crore
+      anchor_5: 0.1
+      anchor_10: 100
+      agg: total
+      weight: 1
+    - name: money realised from exits
+      method: log
+      amount_kinds: [sale]
+      columns:
+      - personal_investment_exit_realised_amounts
+      - personal_investment_exit_realised_returns
+      unit: crore
+      anchor_5: 1
+      anchor_10: 1000
+      agg: total
+      weight: 1
+    - name: return multiple
+      method: log
+      columns:
+      - personal_investment_exit_return_multiples
+      unit: number
+      anchor_5: 2
+      anchor_10: 20
+      agg: largest
+      weight: 1
+    - name: IRR
+      method: log
+      columns:
+      - personal_investment_exit_irr
+      unit: percent
+      anchor_5: 15
+      anchor_10: 60
+      agg: largest
+      weight: 1
+    - name: number of exits
+      method: log_count
+      columns:
+      - personal_investment_exit_transactions
+      anchor_5: 1
+      anchor_10: 10
+      weight: 1
+  G08:
+    name: Business network
+    components:
+    - name: business relationships
+      method: log_count
+      columns:
+      - business_network_business_partners
+      - business_network_co_investors
+      - business_network_co_founders
+      - business_network_strategic_partners
+      - business_network_investment_relationships
+      - business_network_other_business_relationships
+      - iit_madras_network_alumni_business_relationships
+      - iit_madras_network_alumni_co_investors
+      - iit_madras_network_alumni_co_founders
+      - iit_madras_network_faculty_business_relationships
+      - iit_madras_network_faculty_co_investors
+      - iit_madras_network_institution_linked_investment_relationships
+      - iit_madras_network_family_office_relationships
+      - iit_madras_network_company_and_institution_relationships
+      - iit_madras_network_other_relationships
+      anchor_5: 3
+      anchor_10: 30
+      weight: 1
+    - name: IIT Madras alumni and faculty relationships
+      method: log_count
+      columns:
+      - iit_madras_network_alumni_business_relationships
+      - iit_madras_network_alumni_co_investors
+      - iit_madras_network_alumni_co_founders
+      - iit_madras_network_faculty_business_relationships
+      - iit_madras_network_faculty_co_investors
+      - iit_madras_network_institution_linked_investment_relationships
+      - iit_madras_network_family_office_relationships
+      - iit_madras_network_company_and_institution_relationships
+      - iit_madras_network_other_relationships
+      anchor_5: 1
+      anchor_10: 10
+      weight: 2
+  G09:
+    name: Leadership
+    components:
+    - name: seniority
+      method: points
+      columns:
+      - executive_career_seniority
+      table:
+      - match: c-suite|cxo|chief|founder|chair
+        points: 10
+      - match: senior
+        points: 7
+      - match: middle
+        points: 4
+      - match: junior|entry
+        points: 2
+      weight: 2
+    - name: years of experience
+      method: log
+      columns:
+      - executive_career_years_of_experience
+      unit: number
+      anchor_5: 10
+      anchor_10: 40
+      agg: largest
+      weight: 1
+    - name: advisory roles
+      method: log_count
+      columns:
+      - executive_advisory_strategic_advisor_roles
+      - executive_advisory_senior_advisor_roles
+      - executive_advisory_operating_partner_roles
+      - executive_advisory_venture_partner_roles
+      - executive_advisory_business_advisor_roles
+      - executive_advisory_strategic_relationships
+      anchor_5: 1
+      anchor_10: 10
+      weight: 1
+  G10:
+    name: Board roles
+    components:
+    - name: board roles
+      method: dimension
+      dimension: board_roles
+      weight: 2
+    - name: current board seats
+      method: curve
+      columns:
+      - board_governance_role_status
+      - company_directorship_role_status
+      weight: 1
+      match: current
+  G11:
+    name: Industry associations
+    components:
+    - name: industry roles
+      method: log_count
+      columns:
+      - industry_association_memberships
+      - industry_association_participation
+      - industry_association_support
+      - industry_association_organizations
+      - industry_association_activities
+      - industry_leadership_formal_positions
+      - industry_leadership_association_board_roles
+      - industry_leadership_office_bearer_roles
+      - industry_leadership_committee_leadership_roles
+      - industry_leadership_responsibilities
+      - industry_leadership_organizations
+      anchor_5: 1
+      anchor_10: 10
+      weight: 2
+    - name: current industry leadership roles
+      method: curve
+      columns:
+      - industry_leadership_role_status
+      weight: 1
+      match: current
+  G12:
+    name: University relationships
+    components:
+    - name: university relationships
+      method: log_count
+      columns:
+      - academic_university_university_boards
+      - academic_university_academic_advisory_roles
+      - academic_university_university_trusteeships
+      - academic_university_research_collaborations
+      - academic_university_visiting_professorships
+      - academic_university_guest_lectureships
+      - academic_university_honorary_doctorates
+      - academic_university_other_relationships
+      - academic_university_participation_in_institutions
+      - academic_university_participation_with_faculty_and_researchers
+      - academic_university_participation_with_departments
+      - academic_university_participation_in_research_areas
+      anchor_5: 1
+      anchor_10: 10
+      weight: 2
+    - name: board seats, trusteeships, honorary doctorates
+      method: curve
+      columns:
+      - academic_university_university_boards
+      - academic_university_university_trusteeships
+      - academic_university_honorary_doctorates
+      weight: 1
+    - name: how recent
+      method: recency
+      columns:
+      - academic_university_participation_dates
+      weight: 1
+  G13:
+    name: Institutional giving
+    components:
+    - name: employer must spend CSR
+      method: points
+      columns:
+      - current_employer_financial_csr_eligibility_status
+      table: &id001
+      - match: not eligible
+        points: 2
+      - match: eligible
+        points: 8
+      weight: 1
+    - name: own company must spend CSR
+      method: points
+      columns:
+      - owned_controlled_company_financial_csr_eligibility_status
+      table: *id001
+      weight: 2
+    - name: employer CSR capacity
+      method: points
+      columns:
+      - current_employer_financial_csr_funding_capacity_signal
+      table: &id002
+      - match: high|unspent
+        points: 9
+      - match: medium
+        points: 6
+      - match: low
+        points: 3
+      weight: 1
+    - name: own company CSR capacity
+      method: points
+      columns:
+      - owned_controlled_company_financial_csr_funding_capacity_signal
+      table: *id002
+      weight: 2
+    - name: employer CSR money
+      method: log
+      amount_kinds: [csr]
+      columns:
+      - current_employer_financial_csr_current_year_required_expenditure
+      - current_employer_financial_csr_current_year_actual_expenditure
+      - current_employer_financial_csr_current_year_excess_expenditure
+      - current_employer_financial_csr_prior_year_excess_available_for_setoff
+      - current_employer_financial_csr_prior_year_unspent_amount_remaining
+      - current_employer_financial_csr_current_year_unspent_amount
+      - current_employer_financial_csr_current_year_unspent_amount_to_succeeding_years
+      - current_employer_financial_csr_prior_project_surplus_amount
+      - current_employer_financial_csr_current_year_available_for_funding_amount
+      unit: crore
+      anchor_5: 1
+      anchor_10: 100
+      agg: largest
+      weight: 1
+    - name: own company CSR money
+      method: log
+      amount_kinds: [csr]
+      columns:
+      - owned_controlled_company_financial_csr_current_year_required_expenditure
+      - owned_controlled_company_financial_csr_current_year_actual_expenditure
+      - owned_controlled_company_financial_csr_current_year_excess_expenditure
+      - owned_controlled_company_financial_csr_prior_year_excess_available_for_setoff
+      - owned_controlled_company_financial_csr_prior_year_unspent_amount_remaining
+      - owned_controlled_company_financial_csr_current_year_unspent_amount
+      - owned_controlled_company_financial_csr_current_year_unspent_amount_to_succeeding_years
+      - owned_controlled_company_financial_csr_prior_project_surplus_amount
+      - owned_controlled_company_financial_csr_current_year_available_for_funding_amount
+      unit: crore
+      anchor_5: 1
+      anchor_10: 100
+      agg: largest
+      weight: 2
+    - name: institutional gifts
+      method: log
+      amount_kinds: [gift]
+      columns:
+      - institutional_donations_and_grants
+      - institutional_nonprofit_support
+      unit: crore
+      anchor_5: 0.1
+      anchor_10: 100
+      agg: total
+      weight: 1
+    - name: institutional giving and nonprofit roles
+      method: log_count
+      columns:
+      - institutional_philanthropy_activity
+      - institutional_donations_and_grants
+      - institutional_philanthropic_foundations
+      - institutional_nonprofit_support
+      - institutional_philanthropy_role
+      - institutional_social_impact_organizations
+      - institutional_social_impact_programmes_and_activities
+      - institutional_social_impact_cause_themes
+      - institutional_social_impact_person_role
+      - institutional_sustainability_programmes_and_activities
+      - institutional_community_development_programmes_and_activities
+      - nonprofit_governance_organizations_and_roles
+      - nonprofit_governance_responsibilities
+      anchor_5: 1
+      anchor_10: 10
+      weight: 1
+  G14:
+    name: Public visibility
+    components:
+    - name: public visibility
+      method: dimension
+      dimension: public_visibility
+      weight: 2
+    - name: evidenced speaking topics
+      method: log
+      columns:
+      - personal_speaking_topics_evidence_count
+      unit: number
+      anchor_5: 2
+      anchor_10: 20
+      agg: largest
+      weight: 1
+    - name: how recent
+      method: recency
+      columns:
+      - public_recognition_speaking_dates
+      - public_recognition_award_dates
+      - professional_visibility_profile_dates
+      weight: 1
+  G15:
+    name: Wealth and timing events
+    components:
+    - name: timing
+      method: dimension
+      dimension: timing
+      weight: 2
+    - name: cash in hand
+      method: log
+      amount_kinds: [sale]
+      columns:
+      - employee_equity_liquidity_realised_proceeds
+      - founder_owner_exit_financial_values
+      - wealth_creation_founder_owner_financial_values
+      - opportunity_timing_financial_values
+      unit: crore
+      anchor_5: 1
+      anchor_10: 1000
+      agg: total
+      weight: 1
+    - name: paper wealth (unsold equity)
+      method: log
+      columns:
+      - employee_equity_liquidity_unrealised_equity_value
+      unit: crore
+      anchor_5: 1
+      anchor_10: 1000
+      agg: total
+      weight: 1
+    - name: capital raised by their company
+      method: log
+      skip_amounts_after: 'valuation|valued at|post-money|pre-money|market cap'   # money raised, not the valuation
+      columns:
+      - capital_market_capital_raise_amounts
+      unit: crore
+      anchor_5: 10
+      anchor_10: 10000
+      agg: total
+      weight: 1
+    - name: company listed
+      method: points
+      columns:
+      - capital_market_listing_status
+      table:
+      - match: ^listed
+        points: 7
+      - match: unlisted
+        points: 3
+      weight: 1
+  G16:
+    name: IIT Madras engagement
+    components:
+    - name: iitm affinity
+      method: dimension
+      dimension: iitm_affinity
+      weight: 2
+    - name: engagement strength
+      method: points
+      columns:
+      - iitm_alumni_engagement_strength
+      table:
+      - match: strong
+        points: 9
+      - match: moderate
+        points: 6
+      - match: occasional
+        points: 4
+      - match: minimal
+        points: 2
+      weight: 2
+    - name: family generations at IITM
+      method: log
+      columns:
+      - iitm_family_connections_generations
+      unit: number
+      anchor_5: 1
+      anchor_10: 5
+      agg: largest
+      weight: 1
+    - name: how recent
+      method: recency
+      columns:
+      - iitm_alumni_engagement_dates
+      - iitm_faculty_department_ties_dates
+      weight: 1
+  G17:
+    name: Cause positions
+    components:
+    - name: how clearly causes are stated
+      method: points
+      columns:
+      - personal_cause_positions_evidence_strength
+      table: &id003
+      - match: ^strong
+        points: 9
+      - match: ^moderate
+        points: 6
+      - match: ^weak
+        points: 3
+      weight: 2
+    - name: causes and initiatives
+      method: log_count
+      columns:
+      - personal_cause_positions_stated_causes
+      - personal_cause_positions_themes
+      - personal_social_media_cause_themes
+      - personal_social_media_supported_initiatives
+      anchor_5: 1
+      anchor_10: 10
+      weight: 1
+  G18:
+    name: Personal giving
+    components:
+    - name: giving history
+      method: dimension
+      dimension: giving_history
+      weight: 2
+    - name: largest gift
+      method: dimension
+      dimension: largest_gift
+      weight: 2
+    - name: how recent
+      method: recency
+      columns:
+      - personal_family_giving_dates
+      - personal_family_philanthropic_support_dates
+      weight: 1
+  G19:
+    name: Social profiles
+    components:
+    - name: platforms
+      method: curve
+      columns:
+      - personal_social_media_platforms
+      weight: 1
+    - name: profiles found
+      method: curve
+      columns:
+      - personal_social_media_profile_linkedin_url
+      - personal_social_media_profile_x_url
+      - personal_social_media_profile_facebook_url
+      - personal_social_media_profile_instagram_url
+      weight: 1
+      count_filled_columns: true
+    - name: evidence items
+      method: log
+      columns:
+      - personal_social_media_evidence_count
+      unit: number
+      anchor_5: 2
+      anchor_10: 20
+      agg: largest
+      weight: 1
+    - name: evidence strength
+      method: points
+      columns:
+      - personal_social_media_evidence_strength
+      table: *id003
+      weight: 1
+    - name: profile verified
+      method: points
+      columns:
+      - personal_social_media_profile_verification_status
+      table:
+      - match: confirmed
+        points: 9
+      - match: probable
+        points: 6
+      - match: unverified
+        points: 3
+      weight: 1
+group_combine: weighted average of the known components (unknown ones are left out); unknown if none are known
+to_embeddings:
+- current_employer_financial_reporting_scope
+- personal_wealth_reported_networth_scope
+- personal_investment_investor_status
+- personal_investment_investment_status
+- owned_controlled_company_financial_reporting_scope
+- owned_controlled_company_financial_networth_type
+- company_growth_event_types
+- company_funding_event_types
+- company_funding_investor_types
+- company_funding_round_types
+- personal_wealth_realestate_ownership_scope
+- personal_wealth_asset_ownership_scope
+- other_company_ownership_status
+- family_wealth_relationship_types
+- personal_investment_exit_types
+- personal_investment_exit_irr_type
+- company_directorship_role_types
+- nonprofit_governance_role_type
+- wealth_creation_founder_owner_event_types
+- founder_owner_exit_types
+- leadership_change_event_types
+- employee_equity_liquidity_instrument_types
+- personal_family_giving_scope
+not_scored:
+  employee_equity_liquidity_shares_or_options_granted: 'share count without a price: no comparable size (the money value is scored in G15)'
+  employee_equity_liquidity_shares_or_options_vested: 'share count without a price: no comparable size (the money value is scored in G15)'
+  employee_equity_liquidity_shares_acquired_through_exercise: 'share count without a price: no comparable size (the money value is scored in G15)'
+  employee_equity_liquidity_shares_held: 'share count without a price: no comparable size (the money value is scored in G15)'
+  employee_equity_liquidity_shares_sold: 'share count without a price: no comparable size (the money value is scored in G15)'
+  personal_investment_exit_stake_sold_percentages: 'no direction: selling more is not better or worse (money realised is scored in G07)'
+  personal_investment_exit_stake_remaining_percentages: 'no direction: keeping more is not better or worse (value of stakes is scored in G05)'
+  company_financial_strength_total_debt: 'no direction on its own: debt only means something against equity (debt to equity is scored in G02)'
+  company_financial_strength_net_debt: 'no direction on its own: debt only means something against equity (debt to equity is scored in G02)'
+confidence_inputs:
+  personal_wealth_estimated_networth_lower: 'net worth confidence: range narrowness'
+  personal_wealth_estimated_networth_upper: 'net worth confidence: range narrowness'
+  personal_wealth_triangulated_networth_lower: 'net worth confidence: range narrowness'
+  personal_wealth_triangulated_networth_upper: 'net worth confidence: range narrowness'
+  personal_wealth_triangulated_networth_band_width: 'net worth confidence: range narrowness'
+  personal_wealth_triangulated_networth_source_count: 'net worth confidence: number of sources agreeing'
+  personal_wealth_triangulated_networth_confidence: 'net worth confidence: × 1.0 high, 0.85 medium, 0.7 low'
+recency:
+- max_years: 1
+  points: 10
+- max_years: 2
+  points: 8
+- max_years: 3
+  points: 7
+- max_years: 5
+  points: 5
+- max_years: 10
+  points: 3
+- max_years: 999
+  points: 1
+llm_confidence_factor:
+  high: 1.0
+  medium: 0.85
+  low: 0.7
