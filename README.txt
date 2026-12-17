@@ -11,6 +11,7 @@ STAGE 1    python prepare_features.py --people blockb_v2/people.csv --projects b
            no donation data needed; writes scores, how each score was reached, where every column goes, text vectors
 STAGE 2    python train_model.py --prepared prepared --labels blockb_v2/people.csv --projects blockb_v2/projects.csv
            text score + LambdaRank + test table (Random / Wealth list / Our method) + nurture list
+           + drivers.csv / drivers_by_group.csv: what moves the ranking over everyone, numbers vs text
            (or: python train_model.py --people blockb_v2/people.csv --projects blockb_v2/projects.csv  for both)
 
 FILES

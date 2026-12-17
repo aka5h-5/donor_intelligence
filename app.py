@@ -83,6 +83,32 @@ def pitch_list(res, title, description, pool, fit_weight, top):
     return p
 
 
+def complete(res):
+    """Fill in what older results (built before the numbers / text split) don't have yet."""
+    if "pushes" not in res:
+        res["pushes"] = rk.push_table(res["model"], res["X"])
+        res["drivers"], res["drivers_by_group"] = rk.drivers(res["pushes"], res["X"], res.get("group_of"))
+    if "group_pushes_all" not in res:
+        res["group_pushes_all"] = rk.group_pushes(res["model"], res["X"], res.get("group_of"), P=res["pushes"])
+    if "from_numbers" not in res["ranked"]:
+        K = rk.kind_pushes(res["pushes"]).reindex(columns=[rk.KIND_NUMBERS, rk.KIND_TEXT, rk.KIND_TEXT_ALL], fill_value=0.0)
+        k = pd.DataFrame({rd.ID_COL: res["ids"], "from_numbers": K[rk.KIND_NUMBERS].round(2).to_numpy(),
+                          "from_text": (K[rk.KIND_TEXT] + K[rk.KIND_TEXT_ALL]).round(2).to_numpy(),
+                          "top_group": res["group_pushes_all"].idxmax(axis=1).to_numpy()})
+        res["ranked"] = res["ranked"].merge(k, on=rd.ID_COL, how="left")
+    return res
+
+
+def kind_bar(df, x):
+    """Horizontal bars, numbers (blue) and text (orange) stacked, in the order of `df`."""
+    data = df[[x, rk.KIND_NUMBERS, rk.KIND_TEXT]]
+    try:
+        st.bar_chart(data, x=x, y=[rk.KIND_NUMBERS, rk.KIND_TEXT], horizontal=True, stack=True, sort=False,
+                     color=[rk.KIND_COLORS[rk.KIND_NUMBERS], rk.KIND_COLORS[rk.KIND_TEXT]], x_label="", y_label="push")
+    except TypeError:                                                   # older Streamlit
+        st.bar_chart(data.set_index(x), horizontal=True)
+
+
 SEGMENTS = {"Everyone": None, "New prospects (never gave)": [0],
             "Upgrade candidates (lowest donor grade)": [1], "Strong donors (grade 2+)": [2, 3, 4]}
 
@@ -149,14 +175,15 @@ if "res" not in st.session_state:
 """)
     st.stop()
 
-res = st.session_state.res
+res = complete(st.session_state.res)
 ranked = res["ranked"]
 
 # ============================================================================
 # HEADER
 # ============================================================================
 st.title("Donor Intelligence")
-st.caption("74 separate 0–10 scores + text, ranked by LightGBM LambdaRank")
+st.caption("Every group read two ways: 74 separate 0–10 scores (from number columns and amounts written in text) "
+           "+ what the text means (one text part per group), ranked by LightGBM LambdaRank")
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Alumni", f"{len(ranked):,}")
 c2.metric("Past projects", f"{len(res['projects']):,}")
@@ -183,7 +210,8 @@ with tab1:
     view = view.head(int(n))
     cols = ["rank", rd.ID_COL, "projects_backed"] + \
            (["total_donated"] if ranked["total_donated"].notna().any() else []) + \
-           ["band", "percentile", "score", "why", "best_fit_project_themes", "fit_evidence"]
+           ["band", "percentile", "score", "from_numbers", "from_text", "top_group", "why",
+            "best_fit_project_themes", "fit_evidence"]
     st.caption(f"Donor grades (labels) are based on **{res['label_basis']}**.")
     st.dataframe(view[cols],
                  width="stretch", hide_index=True,
@@ -195,6 +223,14 @@ with tab1:
                                 "percentile": st.column_config.ProgressColumn(
                                     "percentile", min_value=0, max_value=100, format="%.1f",
                                     help="Ranks above this % of alumni"),
+                                "from_numbers": st.column_config.NumberColumn(
+                                    "from numbers", format="%+.2f",
+                                    help="Part of the score from the 0–10 scores (number columns + amounts read from text)"),
+                                "from_text": st.column_config.NumberColumn(
+                                    "from text", format="%+.2f",
+                                    help="Part of the score from what the text means. from numbers + from text = score"),
+                                "top_group": st.column_config.TextColumn(
+                                    "strongest group", help="The group that raised this person's rank most"),
                                 "why": st.column_config.TextColumn("Top reasons", width="large"),
                                 "best_fit_project_themes": st.column_config.TextColumn(
                                     "Best-fit projects (fit)", width="large",
@@ -278,179 +314,100 @@ with tab3:
     for part in str(r["why"]).split("; "):
         st.markdown(f"- {part}")
 
-    # ---- 0–10 scores (Block B scoring instruction set) and how each was reached ----
-    sc_df, sc_bd = res.get("scores"), res.get("breakdown")
-    if sc_df is not None:
-        srow = sc_df[sc_df[rd.ID_COL] == pid].iloc[0]
-        gcols = [c for c in sc_df.columns if c.startswith("group_")]
-        if gcols:
-            st.markdown("**Scores (0–10)** — one per group of the 19-group table, each the weighted average of its known "
-                        "parts. Open a group to see its parts (the model's inputs) and how each was worked out; "
-                        "★ = from the scoring instruction set.")
-            gt = pd.DataFrame({"group": [res["breakdown"].loc[res["breakdown"].dimension.str.startswith(c[6:]), "dimension"].iloc[0]
-                                         if (res["breakdown"].dimension.str.startswith(c[6:])).any() else c[6:] for c in gcols],
-                               "score 0–10": [srow[c] for c in gcols],
-                               "confidence": [srow.get(f"conf_{c}") for c in gcols]})
-            st.dataframe(gt, width="stretch", hide_index=True, height=38 + 35 * len(gt), column_config={
-                "score 0–10": st.column_config.NumberColumn(format="%.1f"),
-                "confidence": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.2f")})
-            pbd_all = sc_bd[sc_bd[rd.ID_COL] == pid]
-            prof = res.get("profile") if res.get("profile") is not None else res["people"]
-            cfg_ = sc.route_text_numbers(sc.load_config(), list(prof.columns))
-            reads = sc.parts_reading(cfg_)
-            prow = prof[prof[rd.ID_COL] == pid].iloc[0]
-            idx_ = sc.SourceIndex(prof.columns)
-            cov = res.get("coverage")
-            for g in gt["group"]:
-                part = pbd_all[pbd_all.dimension == g].drop(columns=[rd.ID_COL, "dimension"])
-                total = part[part.item == "GROUP SCORE"]["points_or_score"]
-                with st.expander(f"{g} — {total.iloc[0] if len(total) else 'unknown'}"):
-                    st.markdown("**Parts** — *adds to group* = weight × score ÷ total weight of the known parts; "
-                                "these add up exactly to the group score")
-                    order = ["item", "points_or_score", "how", "weight", "adds_to_group"]
-                    st.dataframe(part[[c for c in order if c in part.columns]].rename(columns={"points_or_score": "score"}),
-                                 width="stretch", hide_index=True,
-                                 column_config={"how": st.column_config.TextColumn(width="large",
-                                                help="value as written → what it was read as → formula = score")})
-                    st.markdown("**How each part's score was worked out**")
-                    lines = []
-                    for _, pr in part[part.item != "GROUP SCORE"].iterrows():
-                        if str(pr.points_or_score) == "unknown":
-                            lines.append(f"- **{pr['item']}**: unknown (nothing written) → left out of the average")
-                            continue
-                        f = str(pr.note).split("; ", 1)[-1].replace("instruction-set score: ", "")
-                        src = f"{pr.as_written}" if str(pr.as_written) not in ("", "nan") else ""
-                        conv = f" → {pr.converted}" if str(pr.converted) not in ("", "nan") else ""
-                        lines.append(f"- **{pr['item']} = {pr.points_or_score}**: {src}{conv} → {f} "
-                                     f"· adds {pr.adds_to_group} to the group (× weight {pr.weight:g} ÷ {part[part.item == 'GROUP SCORE'].weight.iloc[0]:g})")
-                    st.markdown("\n".join(lines))
-                    for it in part.loc[part.item.str.startswith("★"), "item"]:       # full steps of ★ instruction-set parts
-                        d = it[2:].replace(" ", "_")
-                        steps = pbd_all[pbd_all.dimension == d].drop(columns=[rd.ID_COL, "dimension"])
-                        steps = steps[[c for c in ["item", "as_written", "converted", "points_or_score", "note"] if c in steps.columns]]
-                        if len(steps):
-                            st.caption(f"Full steps for {it}: every column it checked, the one it used, and its confidence")
-                            st.dataframe(steps, width="stretch", hide_index=True)
-                    if cov is not None:
-                        gc = cov[cov["group"] == g]
-                        rows_ = []
-                        for c, goes in zip(gc["column"], gc["goes_to"]):
-                            v = prow.get(c)
-                            entry = dict(column=c, value=sc._short(v, 90) if sc._filled(v) else "", read_as="", score_alone=None,
-                                         part="", goes_to=goes)
-                            gk = "G" + g[1:3]
-                            hit = [(k, comp) for k, comp in reads.get(c, []) if k == gk]
-                            if hit:
-                                comp = hit[0][1]
-                                entry["part"] = ("★ " if comp["method"] == "dimension" else "") + comp["name"]
-                                entry["read_as"], entry["score_alone"] = sc.column_read_as(prow, c, comp, cfg_, idx_)
-                            elif not entry["value"]:
-                                entry["read_as"] = "empty"
-                            rows_.append(entry)
-                        cdf = pd.DataFrame(rows_)
-                        if len(cdf):
-                            used = (cdf["part"] != "") & (cdf["read_as"] != "empty")
-                            st.markdown(f"**Every column in this group: {len(cdf)}** — {int(used.sum())} read by a part above, "
-                                        f"{int(((cdf['part'] != '') & ~used).sum())} empty for this person, "
-                                        f"{int((cdf['part'] == '').sum())} go only to text, confidence or 'not scored' (see *goes_to*)")
-                            st.dataframe(cdf.sort_values(["part", "read_as"], key=lambda s: s.eq(""), kind="stable"),
-                                         width="stretch", hide_index=True,
-                                         column_config={"score_alone": st.column_config.NumberColumn(
-                                             format="%.2f", help="This column's value scored on its own with its part's method")})
-            aff_d, aff_m = srow.get("score_iitm_affinity_display"), srow.get("comp_G16_iitm_affinity")
-            if pd.notna(aff_d) and aff_d != aff_m:
-                st.caption(f"G16 ★ IIT Madras affinity shown to the team includes past gifts to IITM ({aff_d:.0f}); "
-                           f"the model only sees {aff_m:.0f}, without that item.")
-
-    # ---- full score breakdown: every feature's push, and proof it adds up ----
-    st.markdown("**Full score breakdown**")
     i = res["ids"].index(pid)
     row = res["X"].iloc[[i]]
-    contrib = res["model"].predict(row, pred_contrib=True)[0]       # one push per feature + base (last)
-    base, pushes = float(contrib[-1]), contrib[:-1]
-    bd = pd.DataFrame({"feature": res["X"].columns,
-                       "input": [rk.pretty(c) for c in res["X"].columns],
-                       "value": [rk._fmt(v) for v in row.iloc[0].tolist()],
-                       "push": pushes})
-    bd = bd.reindex(bd["push"].abs().sort_values(ascending=False).index)
-    left, right = st.columns([3, 2])
-    with left:
-        st.dataframe(bd.drop(columns="feature"), width="stretch", hide_index=True, height=min(38 + 35 * len(bd), 460),
-                     column_config={"push": st.column_config.NumberColumn(
-                         format="%+.3f", help="How much this feature moved the score (average person = 0)")})
-    with right:
-        shown = bd[bd["push"].abs() > 0.005].head(12)                   # 12 biggest pushes
-        try:                                                            # newer Streamlit: keep our order
-            st.bar_chart(shown, x="input", y="push", horizontal=True, sort="-push")
-        except TypeError:                                               # older Streamlit: no sort option
-            st.bar_chart(shown.set_index("input")["push"], horizontal=True)
+    p = res["pushes"].iloc[i]                                       # this person's push from every input
+    kp = rk.kind_pushes(p.to_frame().T).iloc[0]
+    split = rk.group_split(p, res.get("group_of"))                   # group x (numbers, text, total)
+
+    # ---- 1. where the score comes from: numbers vs text --------------------------------
+    st.divider()
+    st.subheader("Where the score comes from")
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Score", f"{p.sum():+.2f}")
+    m2.metric("From numbers (0–10 scores)", f"{kp.get(rk.KIND_NUMBERS, 0):+.2f}",
+              help="The 0–10 scores. They read number columns AND amounts written inside text columns "
+                   "(e.g. '₹12 crore stake sale' in a text field counts towards the wealth parts).")
+    m3.metric("From text", f"{kp.get(rk.KIND_TEXT, 0) + kp.get(rk.KIND_TEXT_ALL, 0):+.2f}",
+              help="What the text means to the text model: one part per group plus the overall text score.")
+    st.caption("Numbers + text add up exactly to the score. Average person = 0; + raised the rank, − lowered it.")
+
+    # ---- 2. score by group: one table, one chart ----------------------------------------
+    st.subheader("Score by group")
+    sc_df, sc_bd = res.get("scores"), res.get("breakdown")
+    srow = sc_df[sc_df[rd.ID_COL] == pid].iloc[0] if sc_df is not None else None
+    gtab = split.rename_axis("group").reset_index()
+    gtab.insert(1, "score 0–10", [srow.get(f"group_{g[:3]}") if srow is not None else None for g in gtab["group"]])
+    gtab = gtab.reindex(gtab["total"].abs().sort_values(ascending=False).index).reset_index(drop=True)
+    st.caption("0–10 score = the group's weighted average of its known parts. The pushes are what moved the rank: "
+               "**numbers** = the group's 0–10 parts, **text** = the meaning of its text. "
+               f"Groups add up exactly to the score ({split['total'].sum():+.2f}).")
+    l1, r1 = st.columns([3, 2])
+    l1.dataframe(gtab, width="stretch", hide_index=True, height=min(38 + 35 * len(gtab), 600), column_config={
+        "score 0–10": st.column_config.NumberColumn(format="%.1f"),
+        rk.KIND_NUMBERS: st.column_config.NumberColumn("numbers", format="%+.3f"),
+        rk.KIND_TEXT: st.column_config.NumberColumn("text", format="%+.3f"),
+        "total": st.column_config.NumberColumn("total push", format="%+.3f")})
+    with r1:
+        kind_bar(gtab[gtab["total"].abs() > 0.005].head(15), "group")
+
+    # ---- 3. each group opened up: its top inputs and how its 0–10 score was reached ------
+    st.markdown("**Each group in detail** — the inputs that moved the rank and how each 0–10 part was worked out.")
+    bd = pd.DataFrame({"feature": res["X"].columns, "input": [rk.pretty(c) for c in res["X"].columns],
+                       "kind": [rk.input_kind(c) for c in res["X"].columns],
+                       "value": [rk._fmt(v) for v in row.iloc[0].tolist()], "push": p.to_numpy()})
+    bd["group"] = [rk.group_of_feature(f, res.get("group_of")) for f in bd["feature"]]
+    pbd_all = sc_bd[sc_bd[rd.ID_COL] == pid] if sc_bd is not None else None
+
+    for _, gr in gtab.iterrows():
+        g = gr["group"]
+        s010 = f"{gr['score 0–10']:.1f}/10 · " if pd.notna(gr["score 0–10"]) else ""
+        with st.expander(f"{g} — {s010}push {gr['total']:+.2f}  (numbers {gr[rk.KIND_NUMBERS]:+.2f} · "
+                         f"text {gr[rk.KIND_TEXT]:+.2f})"):
+            inner = bd[(bd["group"] == g) & (bd["push"].abs() > 0.0005)]
+            st.dataframe(inner[["input", "kind", "value", "push"]].sort_values("push", key=abs, ascending=False),
+                         width="stretch", hide_index=True,
+                         column_config={"push": st.column_config.NumberColumn(format="%+.3f")})
+            if pbd_all is None or g == rk.TEXT_OVERALL:
+                continue
+            part = pbd_all[pbd_all.dimension == g]
+            gw = part[part.item == "GROUP SCORE"].weight
+            lines = []
+            for _, pr in part[part.item != "GROUP SCORE"].iterrows():
+                if str(pr.points_or_score) == "unknown":
+                    lines.append(f"- **{pr['item']}**: unknown (nothing written) → left out of the average")
+                    continue
+                f = str(pr.note).split("; ", 1)[-1].replace("instruction-set score: ", "")
+                src = f"{pr.as_written}" if str(pr.as_written) not in ("", "nan") else ""
+                conv = f" → {pr.converted}" if str(pr.converted) not in ("", "nan") else ""
+                lines.append(f"- **{pr['item']} = {pr.points_or_score}**: {src}{conv} → {f} "
+                             f"· adds {pr.adds_to_group} to the group"
+                             + (f" (× weight {pr.weight:g} ÷ {gw.iloc[0]:g})" if len(gw) else ""))
+            if lines:
+                st.markdown("**0–10 parts**\n" + "\n".join(lines))
+    if srow is not None:
+        aff_d, aff_m = srow.get("score_iitm_affinity_display"), srow.get("comp_G16_iitm_affinity")
+        if pd.notna(aff_d) and aff_d != aff_m:
+            st.caption(f"G16 ★ IIT Madras affinity shown to the team includes past gifts to IITM ({aff_d:.0f}); "
+                       f"the model only sees {aff_m:.0f}, without that item.")
+
+    # ---- 4. proof that the pushes add up to the score ----
+    with st.expander("Check: the pushes add up to the score"):
+        contrib = res["model"].predict(row, pred_contrib=True)[0]
+        base, pushes = float(contrib[-1]), contrib[:-1]
         raw = float(res["model"].predict(row)[0])
-        st.markdown(
-            f"Sum of all pushes: **{pushes.sum():+.3f}**  \n"
-            f"Model output − average ({base:.3f}): **{raw - base:+.3f}**  \n"
-            f"Score shown in the list (rounded to 2 decimals): **{r['score']:+.2f}**")
-        if abs(pushes.sum() - (raw - base)) < 1e-6 and abs(pushes.sum() - r["score"]) <= 0.005 + 1e-9:   # list score is rounded
+        st.markdown(f"Sum of all pushes: **{pushes.sum():+.3f}**  \n"
+                    f"Model output − average ({base:.3f}): **{raw - base:+.3f}**  \n"
+                    f"Score shown in the list (rounded to 2 decimals): **{r['score']:+.2f}**")
+        if abs(pushes.sum() - (raw - base)) < 1e-6 and abs(pushes.sum() - r["score"]) <= 0.005 + 1e-9:
             st.success("All three match: the score is exactly the sum of the pushes.")
         else:
             st.warning("The numbers don't match: something is off in the calculation.")
-        st.caption(f"{int((pushes > 0).sum())} features pushed up, {int((pushes < 0).sum())} pushed down, "
-                   f"{int((pushes == 0).sum())} had no effect for this person.")
 
-    # ---- score by group: the same pushes, added up per group ----
-    bd["group"] = [rk.group_of_feature(f, res.get("group_of")) for f in bd["feature"]]
-    gp = bd.groupby("group")["push"].sum()
-    lai = rk.lai_pushes(gp.to_frame().T).iloc[0]
-    st.markdown("**Score by group**")
-    st.caption("The pushes above, added up per group. Groups add up exactly to the score "
-               f"({gp.sum():+.2f}). + raised the rank, − lowered it.")
-    cols_lai = st.columns(len(lai))
-    for col, (name, v) in zip(cols_lai, lai.items()):
-        col.metric(name, f"{v:+.2f}")
-    gpd = gp.rename("push").rename_axis("group").reset_index()
-    gpd = gpd.reindex(gpd["push"].abs().sort_values(ascending=False).index)
-    l3, r3 = st.columns([2, 3])
-    l3.dataframe(gpd, width="stretch", hide_index=True, height=min(38 + 35 * len(gpd), 460),
-                 column_config={"push": st.column_config.NumberColumn(format="%+.3f")})
-    try:
-        r3.bar_chart(gpd, x="group", y="push", horizontal=True, sort="-push")
-    except TypeError:
-        r3.bar_chart(gpd.set_index("group")["push"], horizontal=True)
-    st.caption("Open a group to see which of its inputs moved the rank (they add up to the group's push).")
-    for g, gpush in zip(gpd["group"], gpd["push"]):
-        inner = bd[bd["group"] == g]
-        inner = inner[inner["push"].abs() > 1e-9]
-        if not len(inner):
-            continue
-        with st.expander(f"{g}: {gpush:+.2f}  ({len(inner)} input{'s' if len(inner) > 1 else ''})"):
-            show = inner.assign(input=inner["feature"].map(rk.pretty))[["input", "value", "push"]]
-            st.dataframe(show, width="stretch", hide_index=True,
-                         column_config={"push": st.column_config.NumberColumn(format="%+.3f")})
-            st.caption(f"Sum: {inner['push'].sum():+.3f}")
-
-    # ---- text_score split by group (which parts of the text raised or lowered it) ----
-    tp = res.get("text_parts")
-    if tp is not None and "text_score" in res["X"].columns:
-        parts = tp.iloc[i].dropna().sort_values(key=abs, ascending=False)
-        st.markdown(f"**Text score breakdown** (text_score = {rk._fmt(res['X'].iloc[i]['text_score'])})")
-        if parts.empty:
-            st.caption("No text for this person.")
-        else:
-            st.caption("One logistic regression reads all text groups side by side. Each group's part is how "
-                       "much it raised (+) or lowered (−) the text score. Groups with no text are not shown.")
-            tpd = parts.rename("part").rename_axis("text group").reset_index()
-            tpd["text group"] = [rk.group_of_feature("text_part_" + g) for g in tpd["text group"]]   # same names as the charts
-            l2, r2 = st.columns([3, 2])
-            l2.dataframe(tpd, width="stretch", hide_index=True, height=min(38 + 35 * len(tpd), 360),
-                         column_config={"part": st.column_config.NumberColumn(format="%+.3f")})
-            try:
-                r2.bar_chart(tpd.head(10), x="text group", y="part", horizontal=True, sort="-part")
-            except TypeError:
-                r2.bar_chart(tpd.head(10).set_index("text group")["part"], horizontal=True)
-
-    prof = res["people"][res["people"][rd.ID_COL] == pid].iloc[0]
     with st.expander("Profile data"):
+        pr_ = res["people"][res["people"][rd.ID_COL] == pid].iloc[0]
         for col in res["people"].columns:
-            v = prof[col]
+            v = pr_[col]
             if col != rd.ID_COL and not (isinstance(v, float) and np.isnan(v)) and v != "":
                 st.markdown(f"**{col.removesuffix('_text').replace('_', ' ')}:** {v}")
 
@@ -460,17 +417,44 @@ with tab4:
     st.dataframe(res["cv"], width="stretch", hide_index=True,
                  column_config={k: st.column_config.NumberColumn(format="%.3f")
                                 for k in res["cv"].columns if k != "model"})
-    st.subheader("What drives the ranking")
-    st.bar_chart(res["importance"].head(15).rename(index=rk.pretty))
-    if res.get("coverage") is not None:
-        cv_ = res["coverage"].copy()
-        st.subheader("Where every input column goes")
-        route = cv_.apply(lambda r: "score + embeddings" if r.scored and r.embedded else "score only" if r.scored else
-                          "embeddings only" if r.embedded else "not scored (reason given)" if str(r.goes_to).startswith("not scored")
-                          else "confidence input", axis=1)
-        cv_.insert(1, "route", route)
-        st.caption(f"{len(cv_)} columns · " + " · ".join(f"{k}: {v}" for k, v in route.value_counts().items()) +
-                   f" · unassigned: {int((cv_.goes_to == 'UNASSIGNED').sum())}")
-        st.dataframe(pd.crosstab(cv_.group, cv_.route), width="stretch")
-        st.dataframe(cv_.drop(columns=["scored", "embedded"]), width="stretch", hide_index=True)
 
+    drv, drg = res["drivers"], res["drivers_by_group"]
+    P = res["pushes"]
+    st.subheader("What drives the ranking, over everyone")
+    st.caption("Each input's push for every person (the same pushes as on the Person tab), averaged over all "
+               f"{len(P):,} alumni.")
+    K_all = drv.groupby("kind")["avg_size"].sum()
+    tot = K_all.sum()
+    k1, k2 = st.columns(2)
+    k1.metric("Share from numbers (0–10 scores)", f"{K_all.get(rk.KIND_NUMBERS, 0) / tot:.0%}",
+              help="Share of the average push from the scores (number columns + amounts read from text)")
+    k2.metric("Share from text", f"{(K_all.get(rk.KIND_TEXT, 0) + K_all.get(rk.KIND_TEXT_ALL, 0)) / tot:.0%}",
+              help="Group text parts + overall text score")
+
+    q1, q2 = st.columns(2)
+    with q1:
+        st.markdown("**Which groups move the ranking** (average size of push)")
+        kind_bar(drg.rename(columns={f"size {rk.KIND_NUMBERS}": rk.KIND_NUMBERS, f"size {rk.KIND_TEXT}": rk.KIND_TEXT})
+                 .sort_values("size total", ascending=False), "group")
+    with q2:
+        st.markdown("**What sets the top 5% apart** (their average push)")
+        kind_bar(drg.rename(columns={f"top {rk.KIND_NUMBERS}": rk.KIND_NUMBERS, f"top {rk.KIND_TEXT}": rk.KIND_TEXT})
+                 .sort_values("top total", ascending=False), "group")
+    st.caption("Left: where the model looks. Right: what the people at the top of the list have going for them "
+               "(average person = 0). Blue = numbers, orange = text.")
+
+    st.markdown("**Top 15 inputs**")
+    st.caption("*Higher value → push*: +1 = a higher value always pushes up, 0 = no clear pattern.")
+    st.dataframe(drv.head(15)[["name", "group", "kind", "share", "avg_push_top", "direction"]],
+                 width="stretch", hide_index=True, column_config={
+                     "name": st.column_config.TextColumn("input", width="large"),
+                     "share": st.column_config.ProgressColumn("share of influence", min_value=0,
+                                                             max_value=float(drv["share"].max()), format="%.1f%%"),
+                     "avg_push_top": st.column_config.NumberColumn("avg push, top 5%", format="%+.3f"),
+                     "direction": st.column_config.NumberColumn("higher value → push", format="%+.2f")})
+    st.download_button("Download all inputs (CSV)", drv.to_csv(index=False).encode(), "drivers.csv", "text/csv")
+
+    if res.get("coverage") is not None:
+        with st.expander("Where every input column goes"):
+            st.dataframe(res["coverage"].drop(columns=["scored", "embedded"], errors="ignore"),
+                         width="stretch", hide_index=True)

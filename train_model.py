@@ -5,10 +5,12 @@ Reads the stage 1 folder (or runs stage 1 first) and:
 
   1. labels        donation grade 0–4 from total_donated
   2. text score    one logistic regression on the text vectors, out-of-fold -> text_score + one part per text group
-  3. model inputs  74 separate scores + 49 text inputs  (other input sets kept only for comparison)
+  3. model inputs  74 separate scores (from numbers AND amounts read from text) + 21 text inputs
+                   (text_score, groups with text, one text part per group of the 19)
   4. LambdaRank    LightGBM, 5 seeds, scores can never lower the rank (monotone)
   5. test table    Random order / Wealth list / Our method (5-fold, NDCG)
-  6. output        ranked nurture list with band, percentile, score, why, score by group, best-fit projects
+  6. output        ranked nurture list with band, percentile, score, why, score from numbers / from text,
+                   score by group, best-fit projects; drivers.csv = what moves the ranking over everyone
 
 Run:
   python train_model.py --prepared prepared/ --labels people.csv --projects projects.csv
@@ -71,16 +73,22 @@ def train(prep, projects, inputs=None, log=print):
     log("  training the final model and writing the reasons…")
     final = rk.fit_ensemble(X, y)
     score, pct, band, base = rk.friendly_scores(final, X)
-    G = rk.group_pushes(final, X, {}).round(3)                        # score by group (adds up to the score)
+    P = rk.push_table(final, X)                                       # every input's push for every person
+    G = rk.group_pushes(final, X, {}, P=P).round(3)                   # score by group (adds up to the score)
+    K = rk.kind_pushes(P).reindex(columns=[rk.KIND_NUMBERS, rk.KIND_TEXT, rk.KIND_TEXT_ALL], fill_value=0.0)   # score from numbers / text (adds up too)
     ranked = pd.concat([pd.DataFrame({rd.ID_COL: ids, "projects_backed": n_backed, "total_donated": total, "label": y,
                                       "band": band, "percentile": pct, "score": np.round(score, 2),
+                                      "from_numbers": K[rk.KIND_NUMBERS].round(2).to_numpy(),
+                                      "from_text": (K[rk.KIND_TEXT] + K[rk.KIND_TEXT_ALL]).round(2).to_numpy(),
+                                      "top_group": G.idxmax(axis=1).to_numpy(),
                                       "why": rk.reasons(final, X, text_parts=parts),
                                       "best_fit_project_themes": best_fit, "fit_evidence": fit_evidence}), G], axis=1)
     ranked = ranked.sort_values("score", ascending=False).reset_index(drop=True)
     ranked.insert(0, "rank", np.arange(1, len(ranked) + 1))
     imp = pd.Series(final.feature_importance(), index=X.columns).sort_values(ascending=False)
+    by_input, by_group = rk.drivers(P, X)
     return dict(ranked=ranked, cv=cv, X=X, model=final, text_parts=parts, group_pushes=G, group_of={},
-                importance=imp, encoder=prep["encoder"], base=base, ids=ids, profiles=profiles, has_profile=has_profile,
+                importance=imp, pushes=P, drivers=by_input, drivers_by_group=by_group, encoder=prep["encoder"], base=base, ids=ids, profiles=profiles, has_profile=has_profile,
                 label_basis=basis, scores=prep["scores"], breakdown=prep["breakdown"], coverage=prep["coverage"], inputs=inputs,
                 profile=prep["people"] if prep["people"].shape[1] > 10 else None,        # after the leak guard
                 text_cols=prep.get("text_cols"))
@@ -127,9 +135,11 @@ def main():
     res["scores"].to_csv(f"{a.out}/scores.csv", index=False)
     res["breakdown"].to_csv(f"{a.out}/scoring_breakdown.csv", index=False)
     res["coverage"].to_csv(f"{a.out}/column_coverage.csv", index=False)
+    res["drivers"].to_csv(f"{a.out}/drivers.csv", index=False)
+    res["drivers_by_group"].to_csv(f"{a.out}/drivers_by_group.csv", index=False)
     print("\n" + res["cv"].to_string(index=False))
     print("\nTop 5:\n" + res["ranked"].head(5)[["rank", rd.ID_COL, "total_donated", "band", "score", "why"]].to_string(index=False))
-    print(f"\nWrote {os.path.abspath(a.out)}/nurture_list.csv, test_results.csv, model_table.csv, scores.csv, scoring_breakdown.csv, column_coverage.csv")
+    print(f"\nWrote {os.path.abspath(a.out)}/nurture_list.csv, test_results.csv, model_table.csv, scores.csv, scoring_breakdown.csv, column_coverage.csv, drivers.csv, drivers_by_group.csv")
 
 
 if __name__ == "__main__":
