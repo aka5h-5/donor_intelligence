@@ -22,7 +22,6 @@ from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
-import yaml
 
 import ranker as rk
 import readers as rd
@@ -31,8 +30,9 @@ MIN_AMOUNT = 10_000            # amounts below ₹10,000 inside text are prices 
 
 
 def load_config(path=None):
-    with open(path or CONFIG_FILE, encoding="utf-8") as f:
-        return yaml.safe_load(f)
+    """scoring_config.yaml + the numbers changed in the app (scoring_overrides.yaml, see settings.py)."""
+    import settings
+    return settings.load_config(path)
 
 
 # ============================================================================ the three methods
@@ -204,7 +204,10 @@ def _read_money(it, skip=None, notes=None, kinds=None, default_kind=None, strict
     t, out = _tn(), []
     for x, is_range, before, k in _tag_money(it):
         shown = f"₹{x / 1e7:,.4g} crore"
-        k = default_kind if fixed else (k or default_kind)    # fixed: the column decides the kind
+        if fixed is True or (isinstance(fixed, (list, tuple)) and k in fixed):
+            k = default_kind                                 # the column name decides the kind (always / for these words)
+        else:
+            k = k or default_kind
         if kinds and (k not in kinds if strict else (k is not None and k not in kinds)):
             if k is not None:
                 notes is not None and notes.append(f"left out {shown} (it is {k}, not {'/'.join(kinds)})")
@@ -525,8 +528,10 @@ def _values(row, cols, unit, skip=None, notes=None, dedupe=False, kinds=None, ro
                 if notes is not None:
                     notes += n
                 year = rd.latest_year_cell(it) if dedupe and vals else np.nan     # slow: only when needed
+                label = _item_label(it) if dedupe and vals and pd.isna(year) else ""
                 for x in vals:
-                    key = (round(x, -3), None if pd.isna(year) else int(year))
+                    # same fact = same amount + same year; with no year, same amount + same description
+                    key = (round(x, -3), int(year) if not pd.isna(year) else (label or None))
                     if dedupe and key[1] is not None and seen.get(key, c) != c:
                         notes is not None and notes.append(f"₹{x / 1e7:,.4g} crore ({key[1]}) already counted from another column")
                         continue
@@ -543,6 +548,14 @@ def _values(row, cols, unit, skip=None, notes=None, dedupe=False, kinds=None, ro
                 if x is not None:
                     out.append(x)
     return out
+
+
+def _item_label(it):
+    """What an item is about, without its amounts and dates: 'Residential property – Pune (₹90.7 lakh)' ->
+    'residential property pune'. Empty when the item is only an amount."""
+    t = re.sub(r"\([^)]*\)", " ", str(it))
+    t = re.sub(rf"(?:{rd.CURRENCY})\s*[\d.,]+\s*\w*|\b\d[\d.,]*\b", " ", t, flags=re.I)
+    return " ".join(re.findall(r"[a-z]+", t.lower()))
 
 
 def _distinct_items(row, cols, match=None):
@@ -643,6 +656,21 @@ def _dim_summary(bd_rows):
     return out
 
 
+def _comp_columns(comp, cfg):
+    """The input columns one group part reads (for a 'dimension' part: the columns of that score)."""
+    if comp["method"] != "dimension":
+        return comp.get("columns") or [c for it in comp.get("items", []) for c in it["columns"]]
+    d = comp["dimension"]
+    if d == "timing":
+        return list(cfg["timing"]["columns"])
+    for sec in ("log_scale", "counts"):
+        if d in cfg.get(sec, {}):
+            return list(cfg[sec][d]["columns"])
+    if d in cfg.get("checklists", {}):
+        return [c for it in cfg["checklists"][d]["items"] for c in it.get("columns", [])]
+    return []
+
+
 def score_groups(row, cfg, idx, dims, now=rd.NOW, dim_bd=None):
     """19 group scores = weighted average of the known components. Returns (scores dict, breakdown rows).
     The 10 instruction-set scores are parts of their groups, marked ★."""
@@ -652,6 +680,7 @@ def score_groups(row, cfg, idx, dims, now=rd.NOW, dim_bd=None):
     for gk, g in cfg["groups"].items():
         num = den = cnum = cden = 0.0
         n_known = 0
+        years = []                                               # newest date of each known part (Layer 3 recency)
         known_rows = []                                          # (breakdown row, weight × score) -> contribution
         for comp in g["components"]:
             sc_, written, conv, formula = score_component(comp, row, cfg, idx, dims, now)
@@ -667,6 +696,9 @@ def score_groups(row, cfg, idx, dims, now=rd.NOW, dim_bd=None):
                 num += comp["weight"] * sc_
                 den += comp["weight"]
                 n_known += 1
+                y_ = _newest_year(row, _comp_columns(comp, cfg), idx)
+                if y_ is not None:
+                    years.append(y_)
                 if conf is not None:
                     cnum, cden = cnum + comp["weight"] * conf, cden + comp["weight"]
             out[f"comp_{gk}_" + re.sub(r"\W+", "_", comp["name"]).strip("_")] = sc_
@@ -699,6 +731,7 @@ def score_groups(row, cfg, idx, dims, now=rd.NOW, dim_bd=None):
         for r_, ws in known_rows:
             r_["adds_to_group"] = round(ws / den, 3)                # weight × score ÷ total known weight
         out[f"conf_{key}"] = round(cnum / cden, 3) if cden else None
+        out[f"year_{key}"] = round(max(years), 2) if years else None      # display only (Layer 3 recency)
         parts_txt = " + ".join(f"{r_['points_or_score']}×{r_['weight']:g}" for r_, _ in known_rows)
         bd.append(dict(person_id=pid, dimension=f"G{int(gk[1:]):02d} {g['name']}", method="group", item="GROUP SCORE",
                        how=(f"({parts_txt}) ÷ {den:g} = {out[key]}" if den else "no part known: unknown"),
@@ -745,6 +778,14 @@ def column_read_as(row, col, comp, cfg, idx):
     return (conv or ("no value found" if sc_ is None else "")), (round(sc_, 2) if sc_ is not None else None)
 
 
+def _fixed_rule(v):
+    """column_kinds third value: 'fixed' -> True (the column name always decides the kind);
+    a list of kinds -> words of those kinds are read as the column's kind; nothing -> False."""
+    if v == "fixed":
+        return True
+    return list(v) if isinstance(v, (list, tuple)) else False
+
+
 def route_text_numbers(cfg, columns, spec=None):
     """Part B for Text/List columns that no part names: attach each to the EXISTING part for every money kind
     (text_numbers.kind_parts), and event lists to the timing score. Decided from column names and data types
@@ -761,7 +802,8 @@ def route_text_numbers(cfg, columns, spec=None):
     parts = {comp["name"]: comp for g in cfg["groups"].values() for comp in g["components"]}
     routed = {}
     for c in auto:
-        ck, fx = next(((r[0], len(r) > 2 and r[2] == "fixed") for r in t.get("column_kinds", []) if re.search(r[1], c)), (None, False))
+        ck, fx = next(((r[0], _fixed_rule(r[2] if len(r) > 2 else None)) for r in t.get("column_kinds", [])
+                       if re.search(r[1], c)), (None, False))
         for k, v in t.get("kind_parts", {}).items():
             if isinstance(v, dict):
                 v = next((pp for pre, pp in v.items() if pre != "default" and c.startswith(pre)), v.get("default"))

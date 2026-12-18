@@ -24,8 +24,8 @@ WEALTH_COLS = ["personal_wealth_reported_networth", "personal_wealth_estimated_n
 DONOR_SEP = ";"
 
 
-AMOUNT_STEPS = [1, 10_00_000, 1_00_00_000, 10_00_00_000]   # ₹0 -> 0, <₹10L -> 1, ₹10L–<₹1Cr -> 2, ₹1Cr–<₹10Cr -> 3,
-                                                          # ₹10Cr+ -> 4  (grade = number of steps reached)
+AMOUNT_STEPS = [1, 1_00_000, 10_00_000, 1_00_00_000]       # ₹0 -> 0, <₹1L -> 1, ₹1L–<₹10L -> 2, ₹10L–<₹1Cr -> 3,
+                                                          # ₹1Cr+ -> 4   (grade = number of steps reached)
 
 
 GRADE_CUTS = [(0, 0), (1, 1), (3, 2)]                   # 0 projects -> 0, 1 -> 1, 2–3 -> 2, 4+ -> 3
@@ -109,8 +109,9 @@ def mask_leaks(people):
 # ============================================================================
 def make_labels(people, projects):
     """Returns (projects_backed, total_donated, grade, description).
-    People CSV has DONATION_COL -> grade 0–4 from TOTAL AMOUNT (AMOUNT_STEPS).
-    Otherwise                   -> grade 0–3 from NUMBER OF PROJECTS backed (GRADE_CUTS)."""
+    People CSV has DONATION_COL -> grade 0–len(AMOUNT_STEPS) from TOTAL AMOUNT (AMOUNT_STEPS).
+    Otherwise                   -> grade 0–len(GRADE_CUTS) from NUMBER OF PROJECTS backed (GRADE_CUTS).
+    Both come from scoring_config.yaml -> labels (settings.apply)."""
     if "donor_ids" in projects:
         n_backed, count_grade = labels_from_projects(people, projects)
     else:
@@ -125,13 +126,18 @@ def make_labels(people, projects):
     return n_backed, total, grade, f"total amount donated ('{rd.DONATION_COL}')"
 
 
+def max_grade(by_amount=True):
+    """The top donation grade: number of amount steps (or project-count cuts)."""
+    return len(AMOUNT_STEPS) if by_amount else len(GRADE_CUTS)
+
+
 def labels_from_projects(people, projects):
     backed = {}
     for d in projects["donor_ids"].fillna(""):
         for pid in filter(None, (x.strip() for x in str(d).split(DONOR_SEP))):
             backed[pid] = backed.get(pid, 0) + 1
     n = people[rd.ID_COL].map(backed).fillna(0).astype(int).to_numpy()
-    grade = np.full(len(n), 3)
+    grade = np.full(len(n), len(GRADE_CUTS))                 # more than the last cut -> the top grade
     for cut, g in reversed(GRADE_CUTS):
         grade[n <= cut] = g
     return n, grade
@@ -243,11 +249,12 @@ def cv_lambdarank(X, y, folds, cat_cols=(), **kw):
     return oof
 
 
-NDCG_K = None   # None = automatic: 100 when each test fold has 1,000+ people, otherwise 10% of a fold
+NDCG_K = None   # None = automatic: 10% of a test fold, kept between NDCG_K_MIN and NDCG_K_MAX
+NDCG_K_MIN, NDCG_K_MAX = 10, 100   # past ~100 the test looks deeper than any nurture list the team works
 
 
 def metric_k(n_people):
-    return NDCG_K or int(min(100, max(10, round(n_people / rd.N_FOLDS / 10))))
+    return NDCG_K or int(min(NDCG_K_MAX, max(NDCG_K_MIN, round(n_people / rd.N_FOLDS / 10))))
 
 
 def ndcg_col(df):
@@ -273,17 +280,14 @@ def baseline_rows(people, y, folds):
 
 def evaluate(name, y, score, folds):
     K = metric_k(len(y))
-    top_grade = y.max()          # 4 with amount grades (3 if nobody reached ₹10Cr), 3 with project-count grades
-    ndcg, top_caught, rate = [], [], []
+    ndcg, rate = [], []
     for k in range(rd.N_FOLDS):
         m = folds == k
         yk, sk = y[m], score[m]
         top = np.argsort(-sk)[:K]
         ndcg.append(ndcg_score([yk], [sk], k=K))
-        top_caught.append((yk[top] == top_grade).sum() / max((yk == top_grade).sum(), 1))
         rate.append((yk[top] >= 1).mean())
     return {"model": name, f"NDCG@{K}": np.mean(ndcg),
-            f"share of top-grade donors in top {K}": np.mean(top_caught),
             f"donor rate in top {K}": np.mean(rate)}
 
 
@@ -334,6 +338,9 @@ def reasons(model, X, k=3, text_parts=None):
     return out
 
 
+BANDS = {"very_high": 99, "high": 95, "medium": 80}   # percentile at or above which a band starts (scoring_config.yaml)
+
+
 def friendly_scores(model, X):
     """Turn raw LambdaRank output into numbers people can read.
       score      = raw output minus the model's average (starting value),
@@ -344,7 +351,8 @@ def friendly_scores(model, X):
     raw = model.predict(X)
     base = float(model.predict(X.iloc[[0]], pred_contrib=True)[0][-1])   # same for everyone
     pct = pd.Series(raw).rank(pct=True).to_numpy() * 100
-    band = np.select([pct >= 99, pct >= 95, pct >= 80], ["Very high", "High", "Medium"], "Low")
+    band = np.select([pct >= BANDS["very_high"], pct >= BANDS["high"], pct >= BANDS["medium"]],
+                     ["Very high", "High", "Medium"], "Low")
     return raw - base, np.round(pct, 1), band, base
 
 

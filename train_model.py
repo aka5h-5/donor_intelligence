@@ -24,6 +24,8 @@ import pandas as pd
 from sklearn.model_selection import StratifiedKFold
 
 import prepare_features as pf
+import layer3 as l3
+import settings
 import ranker as rk
 import readers as rd
 import text_model as tm
@@ -44,6 +46,7 @@ def select_inputs(F, inputs):
 
 def train(prep, projects, inputs=None, log=print):
     inputs = inputs or INPUTS
+    settings.apply(settings.load_config())      # grades, bands and Layer 3 numbers from scoring_config.yaml (+ app changes)
     people, ids = prep["people"], prep["ids"]
     n_backed, total, y, basis = rk.make_labels(people, projects)
     log(f"  labels from {basis}: grades {{{', '.join(f'{int(k)}: {int(v)}' for k, v in pd.Series(y).value_counts().sort_index().items())}}}")
@@ -61,7 +64,7 @@ def train(prep, projects, inputs=None, log=print):
     log(f"  model inputs: {INPUT_SETS[inputs]} -> {X.shape[1]} columns = {len(use)} scores + {T.shape[1]} text")
 
     # test: random order / wealth list (no model) / our method
-    log(f"  testing: 5 folds × {rk.N_SEEDS} models…")
+    log(f"  testing: {rd.N_FOLDS} folds × {rk.N_SEEDS} models…")
     rows = rk.baseline_rows(people, y, folds)
     r = rk.evaluate(f"Our method: {INPUT_SETS[inputs]}", y, rk.cv_lambdarank(X, y, folds), folds)
     rows.append(r)
@@ -87,7 +90,10 @@ def train(prep, projects, inputs=None, log=print):
     ranked.insert(0, "rank", np.arange(1, len(ranked) + 1))
     imp = pd.Series(final.feature_importance(), index=X.columns).sort_values(ascending=False)
     by_input, by_group = rk.drivers(P, X)
-    return dict(ranked=ranked, cv=cv, X=X, model=final, text_parts=parts, group_pushes=G, group_of={},
+    # Layer 3 cross-block scores (display only, never model inputs: they use the donation grade)
+    L3, L3_detail = l3.compute(prep["scores"], prep["people"], ranked, prep["breakdown"])
+    ranked = ranked.merge(L3[[rd.ID_COL, l3.OVERALL_NAME]], on=rd.ID_COL, how="left")
+    return dict(layer3=L3, layer3_detail=L3_detail, ranked=ranked, cv=cv, X=X, model=final, text_parts=parts, group_pushes=G, group_of={},
                 importance=imp, pushes=P, drivers=by_input, drivers_by_group=by_group, encoder=prep["encoder"], base=base, ids=ids, profiles=profiles, has_profile=has_profile,
                 label_basis=basis, scores=prep["scores"], breakdown=prep["breakdown"], coverage=prep["coverage"], inputs=inputs,
                 profile=prep["people"] if prep["people"].shape[1] > 10 else None,        # after the leak guard
@@ -137,9 +143,11 @@ def main():
     res["coverage"].to_csv(f"{a.out}/column_coverage.csv", index=False)
     res["drivers"].to_csv(f"{a.out}/drivers.csv", index=False)
     res["drivers_by_group"].to_csv(f"{a.out}/drivers_by_group.csv", index=False)
+    res["layer3"].to_csv(f"{a.out}/layer3_scores.csv", index=False)
+    res["layer3_detail"].to_csv(f"{a.out}/layer3_breakdown.csv", index=False)
     print("\n" + res["cv"].to_string(index=False))
     print("\nTop 5:\n" + res["ranked"].head(5)[["rank", rd.ID_COL, "total_donated", "band", "score", "why"]].to_string(index=False))
-    print(f"\nWrote {os.path.abspath(a.out)}/nurture_list.csv, test_results.csv, model_table.csv, scores.csv, scoring_breakdown.csv, column_coverage.csv, drivers.csv, drivers_by_group.csv")
+    print(f"\nWrote {os.path.abspath(a.out)}/nurture_list.csv, test_results.csv, model_table.csv, scores.csv, scoring_breakdown.csv, column_coverage.csv, drivers.csv, drivers_by_group.csv, layer3_scores.csv, layer3_breakdown.csv")
 
 
 if __name__ == "__main__":

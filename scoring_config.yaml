@@ -173,12 +173,15 @@ text_numbers:
   # amounts with a kind word are scored)
   # A third value "fixed": the column name decides the kind even when a word says otherwise
   # (a company's CSR spend "funded" or "supported" a programme: it is CSR money, not the person's gift).
+  # A list of kinds: only words of THOSE kinds are read as the column's kind; other kind words still count
+  # ("Series B round" in an angel investment is the round the person invested in, not money they raised;
+  #  "funding" in a grant column is the grant; but "sold" in an investment column is still a sale).
   column_kinds:
     - [csr,      '^company_csr|_csr_', fixed]
-    - [gift,     'giving|donation|philanthrop|grant']
+    - [gift,     'giving|donation|philanthrop|grant', [raised, invested]]
     - [sale,     'exit|stake_sales|realised|sale']
     - [raised,   'funding|capital_raise|placement|qip|rights_issue|preferential']
-    - [invested, 'investment|angel|private_equity|family_office|_funds|alternative']
+    - [invested, 'investment|angel|private_equity|family_office|_funds|alternative', [raised]]
     - [assets,   '^personal_wealth_.*(?:asset|realestate|propert|art_|luxury|auction)']
   # which EXISTING part scores each kind (its anchors are used; no new anchors). A {column prefix: part}
   # map picks by prefix, "default" otherwise. ★ = instruction-set score: routed columns are read only
@@ -533,8 +536,8 @@ groups:
       - personal_investment_exit_investment_amounts
       - personal_investment_venture_capital_activity
       unit: crore
-      anchor_5: 0.1
-      anchor_10: 100
+      anchor_5: 1             # total over every investment column: ₹1 crore -> 5, ₹1,000 crore -> 10
+      anchor_10: 1000         # (was 0.1 / 100 when only these 3 columns counted: a third of people hit 10)
       agg: total
       weight: 1
     - name: money realised from exits
@@ -1080,3 +1083,58 @@ llm_confidence_factor:
   high: 1.0
   medium: 0.85
   low: 0.7
+
+# ======================== DONATION GRADES, BANDS, LAYER 3 ========================
+# Donation grades, bands, the money anchors (anchor_5 / anchor_10 in ₹ crore), the Layer 3 weights (scores / overall)
+# and the source trust tiers (confidence) are also editable in the app (⚙️ Settings); changes there are saved to
+# scoring_overrides.yaml. The other Layer 3 numbers (count curve, age multiplier…) are edited here only.
+
+labels:
+  # Donation grade from the total amount (₹): grade = number of steps reached.
+  # ₹0 -> 0, under ₹1 lakh -> 1, ₹1–10 lakh -> 2, ₹10 lakh–1 crore -> 3, ₹1 crore+ -> 4.
+  # Add a step (e.g. 100000000 for ₹10 crore) to add a grade as bigger donors come in.
+  amount_steps: [1, 100000, 1000000, 10000000]
+  # Used only when there is no amount column: [up to this many projects backed, grade]; more -> next grade.
+  project_grade_cuts: [[0, 0], [1, 1], [3, 2]]
+
+bands:                      # likelihood band from the percentile (share of alumni ranked below)
+  very_high: 99
+  high: 95
+  medium: 80                # below this -> Low
+
+
+layer3:                     # 'Layer 3_Cross block derived scores' (display only, never model inputs)
+  scores:                   # weights per score; unknown items are left out and the rest spread over 100%
+    Financial Capacity: {G01: 0.30, G04: 0.40, G05: 0.15, G06: 0.05, G07: 0.10}
+    Influence: {G08: 0.15, G09: 0.25, G10: 0.20, G11: 0.20, G12: 0.10, G14: 0.10}
+    Philanthropic Capacity: {G01: 0.35, G06: 0.15, G13: 0.20, G18: 0.25, G14: 0.05}
+    IITM Relationship Strength: {G16: 0.30, donation_history: 0.20, event_participation: 0.10,
+                                 meetings_interactions: 0.10, email_campaign_response: 0.10,
+                                 volunteer_mentor_advisory: 0.10, alumni_recognition_roles: 0.10}
+    Opportunity Timing: {G15: 0.55, G16: 0.10, donation_history: 0.10, event_participation: 0.05,
+                         career_progression: 0.20}
+  overall:                  # Overall Donor Opportunity = weighted average of the five
+    Financial Capacity: 0.30
+    Influence: 0.20
+    Philanthropic Capacity: 0.20
+    IITM Relationship Strength: 0.15
+    Opportunity Timing: 0.15
+  count_curve: {0: 0, 1: 5, 2: 6.5, 3: 8, 4: 9}   # events / ties / roles counted -> 0–10; more -> the last value
+  donation_scale: 10        # top donation grade -> this score
+  derived_item_confidence: 0.6
+  unknown_confidence: 0.5
+  age_multiplier: [[0.25, 1.0], [0.5, 0.95], [1, 0.9], [2, 0.8], [5, 0.75]]   # [years up to, multiplier]
+  age_multiplier_older: 0.7
+  career_progression:       # 'career progression' item, read from executive_career_progression (as the sheet says)
+    reached: 0.7            # score = 0.7 × level of the current role + 0.3 × climb (share of the ladder climbed
+    climb: 0.3              #         from the first role, × 10); one role -> its level; no roles -> G09 stand-in
+    levels:                 # job title -> level 0–10, first match wins (top to bottom)
+    - {level: 8, match: 'senior vice president|executive vice president|\b[se]vp\b'}
+    - {level: 7, match: 'vice president|\bvp\b'}
+    - {level: 10, match: 'chief|\bc[a-z]o\b|cxo|founder|chair|managing director|president|owner'}
+    - {level: 5, match: 'associate director|general manager|principal'}
+    - {level: 6, match: 'director|head\b|head of|partner'}
+    - {level: 4, match: 'senior manager|\blead\b|lead '}
+    - {level: 3, match: 'manager|senior'}
+    - {level: 2, match: 'consultant|engineer|scientist|analyst|associate|developer|officer|executive|specialist'}
+    - {level: 1, match: 'intern|trainee|junior|apprentice'}

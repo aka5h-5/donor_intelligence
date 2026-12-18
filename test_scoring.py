@@ -257,6 +257,34 @@ def test_text_list_columns_routed_by_kind():              # Part B for Text/List
     assert sc.score_component(p2["employer CSR money"], row2, cfg2, None, {})[0] is not None
     sc.set_text_rules(CFG)
 
+
+def test_investment_round_words_stay_investment():        # "Series B round" in an angel investment is not fundraising
+    cols = ["person_id", "personal_investment_angel_investments"]
+    cfg = sc.route_text_numbers(CFG, cols, {cols[1]: "List/Object"})
+    sc.set_text_rules(cfg)
+    parts = {c["name"]: c for g in cfg["groups"].values() for c in g["components"]}
+    row = pd.Series({cols[1]: "• Acme (Series B in Acme of ₹3 crore; 2016) <br> • Beta (sold stake for ₹8 crore; 2021)"})
+    inv = parts["amount invested"]
+    close(sc.score_component(inv, row, cfg, None, {})[0], sc.log_score(3, inv["anchor_5"], inv["anchor_10"]))
+    assert sc.score_component(parts["funding raised"], row, cfg, None, {})[0] is None      # not the company's raise
+    cash = parts["cash in hand"]                                                           # 'sold' is still a sale
+    close(sc.score_component(cash, row, cfg, None, {})[0], sc.log_score(8, cash["anchor_5"], cash["anchor_10"]))
+    sc.set_text_rules(CFG)
+
+
+def test_same_asset_in_two_columns_without_year_counted_once():
+    cols = ["personal_wealth_other_high_value_assets", "personal_wealth_asset_breakdown"]
+    row = pd.Series({cols[0]: "• Residential property – Pune (₹90 lakh) <br> • Villa – Goa (₹2 crore)",
+                     cols[1]: "• Residential property – Pune (₹90 lakh) <br> • Residential property – Delhi (₹90 lakh)"})
+    notes = []
+    v = sc._values(row, cols, "crore", None, notes, dedupe=True)
+    close(sum(v), 0.9 + 2 + 0.9)                     # Pune once (same amount + same description), Delhi kept
+    assert any("already counted" in n for n in notes)
+    same_col = pd.Series({cols[0]: "• Flat – Pune (₹1 crore) <br> • Flat – Pune (₹1 crore)"})
+    close(sum(sc._values(same_col, cols[:1], "crore", dedupe=True)), 2.0)                # one column: two flats
+    no_dedupe = sc._values(row, cols, "crore")
+    close(sum(no_dedupe), 0.9 + 2 + 0.9 + 0.9)
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
