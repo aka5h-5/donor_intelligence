@@ -24,8 +24,8 @@ WEALTH_COLS = ["personal_wealth_reported_networth", "personal_wealth_estimated_n
 DONOR_SEP = ";"
 
 
-AMOUNT_STEPS = [1, 10_00_000, 1_00_00_000, 10_00_00_000]   # ₹0 -> 0, <₹10L -> 1, ₹10L–<₹1Cr -> 2, ₹1Cr–<₹10Cr -> 3,
-                                                          # ₹10Cr+ -> 4  (grade = number of steps reached)
+AMOUNT_STEPS = [1, 1_00_000, 10_00_000, 1_00_00_000]       # ₹0 -> 0, <₹1L -> 1, ₹1L–<₹10L -> 2, ₹10L–<₹1Cr -> 3,
+                                                          # ₹1Cr+ -> 4   (grade = number of steps reached)
 
 
 GRADE_CUTS = [(0, 0), (1, 1), (3, 2)]                   # 0 projects -> 0, 1 -> 1, 2–3 -> 2, 4+ -> 3
@@ -109,8 +109,9 @@ def mask_leaks(people):
 # ============================================================================
 def make_labels(people, projects):
     """Returns (projects_backed, total_donated, grade, description).
-    People CSV has DONATION_COL -> grade 0–4 from TOTAL AMOUNT (AMOUNT_STEPS).
-    Otherwise                   -> grade 0–3 from NUMBER OF PROJECTS backed (GRADE_CUTS)."""
+    People CSV has DONATION_COL -> grade 0–len(AMOUNT_STEPS) from TOTAL AMOUNT (AMOUNT_STEPS).
+    Otherwise                   -> grade 0–len(GRADE_CUTS) from NUMBER OF PROJECTS backed (GRADE_CUTS).
+    Both come from scoring_config.yaml -> labels (settings.apply)."""
     if "donor_ids" in projects:
         n_backed, count_grade = labels_from_projects(people, projects)
     else:
@@ -125,13 +126,18 @@ def make_labels(people, projects):
     return n_backed, total, grade, f"total amount donated ('{rd.DONATION_COL}')"
 
 
+def max_grade(by_amount=True):
+    """The top donation grade: number of amount steps (or project-count cuts)."""
+    return len(AMOUNT_STEPS) if by_amount else len(GRADE_CUTS)
+
+
 def labels_from_projects(people, projects):
     backed = {}
     for d in projects["donor_ids"].fillna(""):
         for pid in filter(None, (x.strip() for x in str(d).split(DONOR_SEP))):
             backed[pid] = backed.get(pid, 0) + 1
     n = people[rd.ID_COL].map(backed).fillna(0).astype(int).to_numpy()
-    grade = np.full(len(n), 3)
+    grade = np.full(len(n), len(GRADE_CUTS))                 # more than the last cut -> the top grade
     for cut, g in reversed(GRADE_CUTS):
         grade[n <= cut] = g
     return n, grade
@@ -243,11 +249,12 @@ def cv_lambdarank(X, y, folds, cat_cols=(), **kw):
     return oof
 
 
-NDCG_K = None   # None = automatic: 100 when each test fold has 1,000+ people, otherwise 10% of a fold
+NDCG_K = None   # None = automatic: 10% of a test fold, kept between NDCG_K_MIN and NDCG_K_MAX
+NDCG_K_MIN, NDCG_K_MAX = 10, 100   # past ~100 the test looks deeper than any nurture list the team works
 
 
 def metric_k(n_people):
-    return NDCG_K or int(min(100, max(10, round(n_people / rd.N_FOLDS / 10))))
+    return NDCG_K or int(min(NDCG_K_MAX, max(NDCG_K_MIN, round(n_people / rd.N_FOLDS / 10))))
 
 
 def ndcg_col(df):
@@ -273,17 +280,14 @@ def baseline_rows(people, y, folds):
 
 def evaluate(name, y, score, folds):
     K = metric_k(len(y))
-    top_grade = y.max()          # 4 with amount grades (3 if nobody reached ₹10Cr), 3 with project-count grades
-    ndcg, top_caught, rate = [], [], []
+    ndcg, rate = [], []
     for k in range(rd.N_FOLDS):
         m = folds == k
         yk, sk = y[m], score[m]
         top = np.argsort(-sk)[:K]
         ndcg.append(ndcg_score([yk], [sk], k=K))
-        top_caught.append((yk[top] == top_grade).sum() / max((yk == top_grade).sum(), 1))
         rate.append((yk[top] >= 1).mean())
     return {"model": name, f"NDCG@{K}": np.mean(ndcg),
-            f"share of top-grade donors in top {K}": np.mean(top_caught),
             f"donor rate in top {K}": np.mean(rate)}
 
 
@@ -334,6 +338,9 @@ def reasons(model, X, k=3, text_parts=None):
     return out
 
 
+BANDS = {"very_high": 99, "high": 95, "medium": 80}   # percentile at or above which a band starts (scoring_config.yaml)
+
+
 def friendly_scores(model, X):
     """Turn raw LambdaRank output into numbers people can read.
       score      = raw output minus the model's average (starting value),
@@ -344,7 +351,8 @@ def friendly_scores(model, X):
     raw = model.predict(X)
     base = float(model.predict(X.iloc[[0]], pred_contrib=True)[0][-1])   # same for everyone
     pct = pd.Series(raw).rank(pct=True).to_numpy() * 100
-    band = np.select([pct >= 99, pct >= 95, pct >= 80], ["Very high", "High", "Medium"], "Low")
+    band = np.select([pct >= BANDS["very_high"], pct >= BANDS["high"], pct >= BANDS["medium"]],
+                     ["Very high", "High", "Medium"], "Low")
     return raw - base, np.round(pct, 1), band, base
 
 
@@ -429,13 +437,91 @@ def group_of_feature(name, rule_groups=None):
     return group_label(hits[0]) if hits else "Other"
 
 
-def group_pushes(model, X, rule_groups=None):
+def push_table(model, X):
+    """People x inputs: how much each input moved each person's score (SHAP). Rows add up exactly to the score."""
+    return pd.DataFrame(model.predict(X, pred_contrib=True)[:, :-1], columns=X.columns, index=X.index)
+
+
+# KIND OF INPUT: since text is scored in two ways, every group gets its push from two kinds of input:
+#   numbers  its 0–10 scores (comp_G*): number columns AND amounts read out of its text columns
+#   text     its text part (text_part_G*): what the text in that group MEANS (one logistic regression over all groups)
+# text_score / text_sections_filled read all groups at once, so they stay a separate "Text (overall score)".
+KIND_NUMBERS, KIND_TEXT, KIND_TEXT_ALL = "numbers", "text", "text overall"
+KIND_COLORS = {KIND_NUMBERS: "#257de0", KIND_TEXT: "#f47230"}     # same two colours in every chart
+
+
+def input_kind(name):
+    if name.startswith("text_part_"):
+        return KIND_TEXT
+    if name in ("text_score", "text_sections_filled"):
+        return KIND_TEXT_ALL
+    return KIND_NUMBERS
+
+
+def _group_order(cols):
+    return [group_label(k) for k in GROUPS if group_label(k) in cols] + [c for c in (TEXT_OVERALL, "Other") if c in cols]
+
+
+def group_pushes(model, X, rule_groups=None, P=None):
     """People x groups table of summed pushes (+ 'Text (overall score)', 'Other'). Rows add up to the score."""
-    contrib = model.predict(X, pred_contrib=True)[:, :-1]
-    labels = [group_of_feature(c, rule_groups) for c in X.columns]
-    out = pd.DataFrame(contrib, columns=labels).T.groupby(level=0).sum().T
-    order = [group_label(k) for k in GROUPS if group_label(k) in out] + [c for c in (TEXT_OVERALL, "Other") if c in out]
-    return out[order]
+    P = push_table(model, X) if P is None else P
+    labels = [group_of_feature(c, rule_groups) for c in P.columns]
+    out = P.T.groupby(labels).sum().T
+    return out[_group_order(out.columns)]
+
+
+def kind_pushes(P):
+    """People x kinds (numbers / text / text overall): summed pushes. Rows add up to the score."""
+    out = P.T.groupby([input_kind(c) for c in P.columns]).sum().T
+    return out[[k for k in (KIND_NUMBERS, KIND_TEXT, KIND_TEXT_ALL) if k in out]]
+
+
+def group_split(p, rule_groups=None):
+    """One person's pushes (Series: input -> push) -> one row per group: numbers, text, total."""
+    df = pd.DataFrame({"group": [group_of_feature(c, rule_groups) for c in p.index],
+                       "kind": [input_kind(c) for c in p.index], "push": p.to_numpy()})
+    df.loc[df.kind == KIND_TEXT_ALL, "kind"] = KIND_TEXT
+    out = df.pivot_table(index="group", columns="kind", values="push", aggfunc="sum", fill_value=0.0)
+    for k in (KIND_NUMBERS, KIND_TEXT):
+        if k not in out:
+            out[k] = 0.0
+    out = out[[KIND_NUMBERS, KIND_TEXT]].reindex(_group_order(out.index))
+    out["total"] = out.sum(axis=1)
+    return out
+
+
+def drivers(P, X, rule_groups=None, top_share=0.05):
+    """The overall pattern, over everyone: what moves the ranking and what sets the top apart.
+    Returns (by_input, by_group):
+      by_input  one row per input: group, kind, average size of its push (mean |push|), average push for the
+                top `top_share` of the list, share of people it pushed up, and direction (does a higher value go with
+                a higher push: Spearman correlation of value and push, over people with a value)
+      by_group  one row per group: average size of its push from numbers and from text, and their average push
+                in the top `top_share` (what makes those people rank high)"""
+    score = P.sum(axis=1)
+    top = score >= score.quantile(1 - top_share)
+    rows = []
+    for c in P.columns:
+        v, p = pd.to_numeric(X[c], errors="coerce"), P[c]
+        known = v.notna()
+        direction = (v[known].rank().corr(p[known].rank()) if known.sum() > 10 and v[known].nunique() > 1 else np.nan)
+        rows.append(dict(input=c, name=pretty(c), group=group_of_feature(c, rule_groups), kind=input_kind(c),
+                         avg_size=p.abs().mean(), avg_push_top=p[top].mean(), pushed_up=(p > 1e-9).mean(),
+                         known=known.mean(), direction=direction))
+    by_input = pd.DataFrame(rows).sort_values("avg_size", ascending=False).reset_index(drop=True)
+    by_input["share"] = by_input["avg_size"] / by_input["avg_size"].sum()
+    gk = by_input.assign(kind=by_input.kind.replace({KIND_TEXT_ALL: KIND_TEXT}))
+    size = gk.pivot_table(index="group", columns="kind", values="avg_size", aggfunc="sum", fill_value=0.0)
+    topp = gk.pivot_table(index="group", columns="kind", values="avg_push_top", aggfunc="sum", fill_value=0.0)
+    by_group = pd.DataFrame(index=_group_order(size.index))
+    for k in (KIND_NUMBERS, KIND_TEXT):
+        by_group[f"size {k}"] = size.get(k, 0.0)
+        by_group[f"top {k}"] = topp.get(k, 0.0)
+    by_group = by_group.fillna(0.0)
+    by_group["size total"] = by_group[f"size {KIND_NUMBERS}"] + by_group[f"size {KIND_TEXT}"]
+    by_group["top total"] = by_group[f"top {KIND_NUMBERS}"] + by_group[f"top {KIND_TEXT}"]
+    by_group["share"] = by_group["size total"] / by_group["size total"].sum()
+    return by_input, by_group.rename_axis("group").reset_index()
 
 
 def lai_pushes(gp):

@@ -13,6 +13,7 @@ Output folder:
   scores.csv                    74 scores, 19 group averages + confidence, display-only IITM affinity
   scoring_breakdown.csv         HOW every score was reached: field, value as written, conversion, points, formula
   column_coverage.csv           where EVERY input column goes (score / embeddings / confidence / not scored + why)
+  feature_usage.csv             the same, one row per column in plain columns: taken in as, which scores, which text part
   number_columns_with_text.csv  cells in number columns that held words: what was read, or "unknown"
   text_vectors.npz              text vectors per person per text group (stage 2 makes the text score from these)
   embed_extras/                 project vectors, encoder, text chunks (project fit and the Pitch tab)
@@ -21,6 +22,8 @@ Output folder:
 Run:
   python prepare_features.py --people people.csv --projects projects.csv --out prepared/
   options: --spec blockb_variable_types.csv  --embedder st
+  python prepare_features.py --usage        how each of the 587 columns is taken in, from the data types and
+                                            scoring_config.yaml only (no data needed) -> feature_usage.csv
 Re-scoring after editing scoring_config.yaml = rerun this step (no LLM calls).
 Then: python train_model.py --prepared prepared/ --labels people.csv --projects projects.csv
 """
@@ -64,6 +67,42 @@ def text_columns(people, spec, cfg):
         scored = sc.scored_columns(cfg)
         out = [c for c in out if c not in scored]
     return out
+
+
+# ============================================================================ how each column is taken in
+USE_ORDER = ["Score + embeddings", "Score only", "Embeddings only", "Confidence only", "Not used (reason given)",
+             "Unassigned"]
+
+
+def usage_table(cov):
+    """sc.coverage() in plain columns, one row per input column:
+    taken in as · 0–10 scores it feeds · text part its words go to (embeddings) · other use (confidence / why not)."""
+    rows = []
+    for r in cov.itertuples(index=False):
+        dd = [] if r.goes_to == "UNASSIGNED" else str(r.goes_to).split(" | ")
+        scores = [d.replace(" score: ", " ").removeprefix("score: ") for d in dd
+                  if "score:" in d and not d.startswith("not")]
+        other = [d for d in dd if not ("score:" in d and not d.startswith("not")) and not d.startswith("embeddings")]
+        emb = any(d.startswith("embeddings") for d in dd)
+        used = ("Score + embeddings" if scores and emb else "Score only" if scores else "Embeddings only" if emb
+                else "Not used (reason given)" if any(d.startswith("not scored") for d in dd)
+                else "Confidence only" if any("confidence" in d for d in dd) else "Unassigned")
+        rows.append({"column": r.column, "group": r.group, "data_type": r.data_type, "taken_in_as": used,
+                     "scores": " | ".join(scores),
+                     "text_part": tm.section_of(r.column, "groups").replace("_", " ") if emb else "",
+                     "other_use": " | ".join(other)})
+    return pd.DataFrame(rows)
+
+
+def feature_usage(spec_path=rd.SPEC_FILE, cfg=None):
+    """How each column of the data-type list is taken in, with no data: decided by the data types and
+    scoring_config.yaml (+ the app's settings). One difference with a real build: a 'Categorical' column that
+    turns out to hold sentences is also embedded then."""
+    spec = rd.load_spec(spec_path)
+    cols = list(spec)
+    cfg = sc.route_text_numbers(cfg or sc.load_config(), cols, spec)
+    text_cols = text_columns(pd.DataFrame(columns=cols), spec, cfg)
+    return usage_table(sc.coverage(cols, spec, cfg, text_cols))
 
 
 # ============================================================================ stage 1
@@ -135,6 +174,7 @@ def save_prepared(prep, out):
     prep["scores"].to_csv(os.path.join(out, "scores.csv"), index=False)
     prep["breakdown"].to_csv(os.path.join(out, "scoring_breakdown.csv"), index=False)
     prep["coverage"].to_csv(os.path.join(out, "column_coverage.csv"), index=False)
+    usage_table(prep["coverage"]).to_csv(os.path.join(out, "feature_usage.csv"), index=False)
     chk = number_text_check(prep["people"])
     chk.to_csv(os.path.join(out, "number_columns_with_text.csv"), index=False)
     print(f"  number columns with text instead of a number: {len(chk)} cells -> number_columns_with_text.csv")
@@ -196,12 +236,21 @@ def load_prepared(out, labels=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--people", required=True, help="people CSV: person_id + Block B variables (donation column optional)")
+    ap.add_argument("--people", help="people CSV: person_id + Block B variables (donation column optional)")
     ap.add_argument("--projects", default=None, help="projects CSV (title, description) — embedded in the same space")
     ap.add_argument("--spec", default=rd.SPEC_FILE)
     ap.add_argument("--embedder", choices=["tfidf", "st"], default="tfidf")
     ap.add_argument("--out", default="prepared")
+    ap.add_argument("--usage", action="store_true", help="only write feature_usage.csv: how each column is taken in")
     a = ap.parse_args()
+    if a.usage:
+        u = feature_usage(a.spec)
+        u.to_csv("feature_usage.csv", index=False)
+        print(f"{len(u)} columns:\n" + u["taken_in_as"].value_counts().reindex(USE_ORDER).dropna().astype(int)
+              .to_string() + "\nWrote feature_usage.csv")
+        return
+    if not a.people:
+        ap.error("--people is required (or --usage)")
     t0 = time.time()
     people = pd.read_csv(a.people)
     projects = pd.read_csv(a.projects) if a.projects else pd.DataFrame(columns=["project_id", "title", "description", "donor_ids"])

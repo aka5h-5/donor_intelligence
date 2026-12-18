@@ -17,14 +17,47 @@ import ranker as rk
 # ============================================================================
 # 3. TEXT -> CHUNKS -> EMBEDDINGS -> SECTION VECTORS
 # ============================================================================
-def make_chunks(parts, limit=1500):
-    chunks, cur = [], ""
-    for part in parts:
-        if cur and len(cur) + len(part) + 2 > limit:
+CHUNK_CHARS = 1500    # TF-IDF stand-in: reads any length, chunks only group the text
+CHUNK_TOKENS = 250    # sentence-transformer: all-MiniLM-L6-v2 reads at most 256 tokens (2 of them special) and
+                      # silently DROPS the rest. Counted with its own tokenizer, because characters per token vary
+                      # (about 570-800 characters fit, depending on names and numbers in the text).
+
+
+def _char_sizes(texts):
+    return [len(t) for t in texts]
+
+
+def _token_sizes(texts):
+    """Tokens each text takes in the sentence-transformer, without the 2 special tokens."""
+    if not texts:                      # the tokenizer raises IndexError on an empty list
+        return []
+    return [len(ids) for ids in _st_model().tokenizer(list(texts), add_special_tokens=False)["input_ids"]]
+
+
+def make_chunks(parts, limit=CHUNK_CHARS, size=_char_sizes):
+    """Join parts with '. ' into chunks of at most `limit`, measured by `size` (characters or tokens).
+    A part longer than `limit` on its own is cut at word boundaries, so nothing goes past the encoder's limit."""
+    pieces = []
+    for part, n in zip(parts, size(parts)):
+        if n <= limit:
+            pieces.append((part, n))
+            continue
+        words, cur, cur_n = part.split(), [], 0
+        for w, m in zip(words, size(words)):
+            if cur and cur_n + m + 1 > limit:
+                pieces.append((" ".join(cur), cur_n))
+                cur, cur_n = [], 0
+            cur_n += m + (1 if cur else 0)
+            cur.append(w)
+        if cur:
+            pieces.append((" ".join(cur), cur_n))
+    chunks, cur, cur_n = [], "", 0
+    for part, n in pieces:                      # ". " costs 2 characters or 1 token: count 2 to be safe
+        if cur and cur_n + n + 2 > limit:
             chunks.append(cur)
-            cur = part
+            cur, cur_n = part, n
         else:
-            cur = f"{cur}. {part}" if cur else part
+            cur, cur_n = (f"{cur}. {part}", cur_n + n + 2) if cur else (part, n)
     if cur:
         chunks.append(cur)
     return chunks
@@ -120,6 +153,7 @@ def embed_all(people, text_cols, projects, kind, mode=None):
     what each piece of text is about. One vector per (person, section) = average of its chunks."""
     mode = mode or TEXT_MODE
     secs = {c: section_of(c, mode) for c in text_cols}
+    limit, size = (CHUNK_TOKENS, _token_sizes) if kind == "st" else (CHUNK_CHARS, _char_sizes)
     rows = []
     for pid, *texts in people[[rd.ID_COL] + text_cols].itertuples(index=False):
         parts = {}
@@ -131,7 +165,7 @@ def embed_all(people, text_cols, projects, kind, mode=None):
                     pieces[0] = f"{rk._label(col, secs[col])}: {pieces[0]}"
                 parts.setdefault(secs[col], []).extend(pieces)
         for sec, pcs in parts.items():
-            rows += [(pid, sec, c) for c in make_chunks(pcs)]
+            rows += [(pid, sec, c) for c in make_chunks(pcs, limit, size)]
     chunks = pd.DataFrame(rows, columns=[rd.ID_COL, "section", "text"])
     proj_text = (projects["title"].fillna("") + ". " + projects["description"].fillna("")).tolist()
     all_text = chunks["text"].tolist() + proj_text
